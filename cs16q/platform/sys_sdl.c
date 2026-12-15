@@ -443,6 +443,16 @@ int main (int c, char **v)
 #endif
 
 	COM_InitArgv(c, v);
+	/* cs16q: the game lives in <basedir>/cstrike; Quake's own id1 directory is not needed */
+	if (!COM_CheckParm ("-game") && com_argc + 2 <= 50)
+	{
+		static char *argv2[50];
+		int k;
+		for (k = 0; k < com_argc; k++) argv2[k] = com_argv[k];
+		argv2[com_argc++] = "-game";
+		argv2[com_argc++] = "cstrike";
+		com_argv = argv2;
+	}
 	parms.argc = com_argc;
 	parms.argv = com_argv;
 

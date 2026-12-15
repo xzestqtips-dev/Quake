@@ -3,7 +3,7 @@
 GLQuake (id-Software/Quake, GPL) with an SDL3 platform layer. Base for the CS 1.6 port.
 
 Drop this folder into the root of your fork, next to `WinQuake/`. The engine files in `WinQuake/` are
-untouched except for the hooks: `git apply cs16q/patches/0001-studio-hooks.patch` then `git apply cs16q/patches/0002-hooks.patch` (from the repo root;
+untouched except for the hooks: `git apply cs16q/patches/0001-studio-hooks.patch` then `0002-hooks.patch`, then `0003-no-quake-data.patch` (from the repo root;
 adds `mod_studio`, `model_t.studio`, the `IDST` case in `Mod_LoadModel`, and `mod_studio` in `R_StoreEfrags`,
 which would otherwise `Sys_Error` on a studio entity).
 
@@ -39,9 +39,13 @@ Needs a GL library to link on desktop. Run with `-basedir <folder with id1/pak0.
 ## Android
 `android/fetch-deps.sh` clones SDL3 (release-3.4.22) and gl4es (pinned commit) into the project; the workflow runs it,
 then `./gradlew assembleDebug`. Output: `app/build/outputs/apk/debug/app-debug.apk` (artifact `cs16q-apk`), arm64 only.
-- Put game data in the APK as `assets/gamedata/id1/pak0.pak` (later `gamedata/cstrike/...`). On launch it is copied to
-  the app's internal storage (again after each reinstall) and used as Quake's `-basedir`.
-- Errors show as a message box and in logcat (tag SDL / cs16q). Without pak0.pak you get "couldn't load gfx.wad".
+- No Quake data is needed. The engine is started with `-game cstrike`, so game files live in `assets/gamedata/cstrike/`.
+  `tools/make_boot_assets.py <that dir>` generates the four files the GLQuake core insists on at startup (`gfx.wad` with a
+  stand-in font, `gfx/palette.lmp`, `gfx/colormap.lmp`, `gfx/conback.lmp`); the output is already in the project.
+  `0003-no-quake-data.patch` makes missing Quake HUD lumps resolve to a blank pic instead of a fatal error.
+  Put your CS files next to them, e.g. `cstrike/resource/GameMenu.res`. Maps (`maps/*.bsp`) need the BSP30 glue (not done).
+  On launch the tree is copied to the app's internal storage (again after each reinstall).
+- Errors show as a message box and in logcat (tag SDL / cs16q).
 - Not run on a device yet: the first CI run is the first time the NDK build and gl4es get compiled.
 
 ## Next

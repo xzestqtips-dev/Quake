@@ -122,13 +122,22 @@ lumpinfo_t	*W_GetLumpinfo (char *name)
 	return NULL;
 }
 
+// cs16q: gfx.wad only carries the font; every other Quake HUD lump (sbar, weapons, faces...) is
+// replaced by a blank 8x8 pic so the Quake status bar code can run without Quake's data.
+static struct { int width, height; byte data[64]; } blank_pic = { 8, 8, { 0 } };
+
 void *W_GetLumpName (char *name)
 {
-	lumpinfo_t	*lump;
-	
-	lump = W_GetLumpinfo (name);
-	
-	return (void *)(wad_base + lump->filepos);
+	lumpinfo_t	*lump_p;
+	int		i;
+	char	clean[16];
+
+	W_CleanupName (name, clean);
+	for (lump_p=wad_lumps, i=0 ; i<wad_numlumps ; i++,lump_p++)
+		if (!strcmp(clean, lump_p->name))
+			return (void *)(wad_base + lump_p->filepos);
+
+	return (void *)&blank_pic;
 }
 
 void *W_GetLumpNum (int num)
