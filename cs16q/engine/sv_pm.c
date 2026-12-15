@@ -15,6 +15,7 @@ cvar_t	sv_airaccelerate   = {"sv_airaccelerate", "10"};
 cvar_t	sv_wateraccelerate = {"sv_wateraccelerate", "10"};
 cvar_t	sv_waterfriction   = {"sv_waterfriction", "1"};
 cvar_t	sv_stepsize        = {"sv_stepsize", "18"};
+cvar_t	cs_weaponspeed     = {"cs_weaponspeed", "1"};	// 1: Quake weapons slow you like their CS stand-ins (only when progs has no .maxspeed)
 
 extern	cvar_t	sv_gravity, sv_friction, sv_edgefriction, sv_stopspeed, sv_maxspeed, sv_accelerate, sv_maxvelocity;
 void SV_Impact (edict_t *e1, edict_t *e2);
@@ -137,6 +138,71 @@ static int PMG_RandomLong (int lo, int hi)
 	return lo + (rand () % (hi - lo + 1));
 }
 
+/*
+==================
+Quake flag bits that GoldSrc uses for something else.  FL_JUMPRELEASED (4096, Quake's jump debounce, set by
+PlayerPreThink every frame jump is not held) is GoldSrc's FL_FROZEN, which pm_cs.c reads as "ignore all input".
+Quake's 1<<20 (archive override) is GoldSrc's FL_ONTRAIN.  They are kept out of pm.flags and put back afterwards.
+==================
+*/
+#define SVPM_FOREIGN_FLAGS	(FL_JUMPRELEASED | (1<<20))
+
+/*
+==================
+Per-player max speed.  CS stores it in pev->maxspeed, set by the game from the weapon in hand (and 1 while frozen).
+If the loaded progs.dat declares a float field .maxspeed the game decides: > 0 is the limit, 0 means only
+sv_maxspeed applies.  Without that field (stock progs) the Quake weapon is mapped to a CS weapon of similar weight,
+which is a stand-in until the game code exists; cs_weaponspeed 0 turns that off.
+==================
+*/
+static int pm_maxspeed_ofs = -1;
+
+void SV_CSProgsLoaded (void)
+{
+	ddef_t	*d;
+
+	pm_maxspeed_ofs = -1;
+	d = ED_FindField ("maxspeed");
+	if (d && (d->type & ~DEF_SAVEGLOBAL) == ev_float)
+		pm_maxspeed_ofs = d->ofs;
+}
+
+static float SV_CSMaxSpeed (edict_t *ent)
+{
+	int		w, csw;
+	float	v;
+
+	if (pm_maxspeed_ofs >= 0)
+	{
+		v = ((float *)&ent->v)[pm_maxspeed_ofs];
+		return (v > 0) ? v : 0;
+	}
+	if (!cs_weaponspeed.value)
+		return 0;
+
+	w = (int)ent->v.weapon;
+	switch (w)
+	{
+	case IT_AXE:				csw = PM_CSW_KNIFE;		break;	// 250
+	case IT_SHOTGUN:			csw = PM_CSW_M3;			break;	// 230
+	case IT_SUPER_SHOTGUN:		csw = PM_CSW_XM1014;	break;	// 240
+	case IT_NAILGUN:			csw = PM_CSW_MP5N;		break;	// 250
+	case IT_SUPER_NAILGUN:		csw = PM_CSW_M249;		break;	// 220
+	case IT_GRENADE_LAUNCHER:	csw = PM_CSW_GALIL;		break;	// 240
+	case IT_ROCKET_LAUNCHER:	csw = PM_CSW_SG550;		break;	// 210
+	case IT_LIGHTNING:			csw = PM_CSW_AK47;		break;	// 221
+	default:					return 0;
+	}
+	return PM_CSWeaponMaxSpeed (csw, 0, 0);
+}
+
+qboolean SV_CSMoveActive (int clientnum)
+{
+	if (clientnum < 1 || clientnum > MAX_SCOREBOARD)
+		return false;
+	return pmstate[clientnum-1].moved;
+}
+
 void SV_CSInit (void)
 {
 	Cvar_RegisterVariable (&cs_move);
@@ -144,6 +210,7 @@ void SV_CSInit (void)
 	Cvar_RegisterVariable (&sv_wateraccelerate);
 	Cvar_RegisterVariable (&sv_waterfriction);
 	Cvar_RegisterVariable (&sv_stepsize);
+	Cvar_RegisterVariable (&cs_weaponspeed);
 }
 
 static void PMG_Setup (void)
@@ -190,7 +257,7 @@ qboolean SV_CSMoveConsume (int clientnum)
 void SV_CSMove (edict_t *ent, usercmd_t *ucmd, int clientnum)
 {
 	pmstate_t	*st;
-	int			i, buttons;
+	int			i, buttons, oldflags;
 	edict_t		*ground;
 
 	if (clientnum < 0 || clientnum >= MAX_SCOREBOARD)
@@ -245,7 +312,8 @@ void SV_CSMove (edict_t *ent, usercmd_t *ucmd, int clientnum)
 	pm.flSwimTime = st->flSwimTime;
 	pm.flTimeStepSound = st->flTimeStepSound;
 	pm.iStepLeft = st->iStepLeft;
-	pm.flags = (int)ent->v.flags;
+	oldflags = (int)ent->v.flags;
+	pm.flags = oldflags & ~SVPM_FOREIGN_FLAGS;
 	pm.usehull = (pm.flags & PM_FL_DUCKING) ? PM_HULL_DUCK : PM_HULL_STAND;
 	pm.gravity = 1.0f;
 	pm.friction = 1.0f;
@@ -255,8 +323,8 @@ void SV_CSMove (edict_t *ent, usercmd_t *ucmd, int clientnum)
 	pm.movetype = (int)ent->v.movetype;
 	pm.waterlevel = (int)ent->v.waterlevel;
 	pm.watertype = (int)ent->v.watertype;
-	pm.maxspeed = mv.maxspeed;
-	pm.clientmaxspeed = mv.maxspeed;
+	pm.maxspeed = mv.maxspeed;				// sv_maxspeed
+	pm.clientmaxspeed = SV_CSMaxSpeed (ent);	// weapon limit (0 = none); pm_cs.c takes the smaller
 	pm.effects = 0;
 	pm.numtouch = 0;
 	pm.nummoveent = 0;
@@ -301,7 +369,7 @@ void SV_CSMove (edict_t *ent, usercmd_t *ucmd, int clientnum)
 	VectorCopy (pm.velocity, ent->v.velocity);
 	VectorCopy (pm.punchangle, ent->v.punchangle);
 	VectorCopy (pm.view_ofs, ent->v.view_ofs);
-	ent->v.flags = (float)pm.flags;
+	ent->v.flags = (float)((pm.flags & ~SVPM_FOREIGN_FLAGS) | (oldflags & SVPM_FOREIGN_FLAGS));
 	ent->v.waterlevel = (float)pm.waterlevel;
 	ent->v.watertype = (float)pm.watertype;
 	if (pm.onground >= 0 && pm.onground < pm.numphysent)

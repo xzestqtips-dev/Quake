@@ -1057,9 +1057,13 @@ Player character actions
 ================
 */
 qboolean SV_CSMoveConsume (int clientnum);
+qboolean SV_CSMoveActive (int clientnum);
 
 void SV_Physics_Client (edict_t	*ent, int num)
 {
+	float	button2;
+	qboolean	hidejump;
+
 	if ( ! svs.clients[num-1].active )
 		return;		// unconnected slot
 
@@ -1068,7 +1072,16 @@ void SV_Physics_Client (edict_t	*ent, int num)
 //	
 	pr_global_struct->time = sv.time;
 	pr_global_struct->self = EDICT_TO_PROG(ent);
+	// cs16q: pm_cs.c already did the jump this frame (CS rules: no auto-bunnyhop).  Quake's PlayerPreThink would
+	// jump a second time (+270, plays the jump sound) whenever the CS jump was refused, so it must not see the
+	// button.  It is only hidden for the call: the real state is what the next SV_ClientThink needs.
+	button2 = ent->v.button2;
+	hidejump = SV_CSMoveActive (num);
+	if (hidejump)
+		ent->v.button2 = 0;
 	PR_ExecuteProgram (pr_global_struct->PlayerPreThink);
+	if (hidejump)
+		ent->v.button2 = button2;
 	
 //
 // do a move

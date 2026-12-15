@@ -34,6 +34,12 @@ jobs:
             -Ics16q/engine cs16q/engine/pm_cs.c cs16q/tests/pm_test.c -lm -o pm_test
           ./pm_test
 
+      - name: CS hull tests (real world.c against a fake BSP)
+        run: |
+          gcc -std=gnu89 -g -O1 -Wall -Wno-unused -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+            -IWinQuake -Ics16q/engine cs16q/tests/hull_test.c WinQuake/world.c WinQuake/mathlib.c -lm -o hull_test
+          ./hull_test
+
       - name: Fetch SDL3 and gl4es
         run: cs16q/android/fetch-deps.sh
 

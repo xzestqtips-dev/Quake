@@ -719,7 +719,7 @@ Handles selection or creation of a clipping hull, and offseting (and
 eventually rotation) of the end points
 ==================
 */
-trace_t SV_ClipMoveToEntity (edict_t *ent, vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end)
+static trace_t SV_ClipMoveToEntityHull (edict_t *ent, vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end)
 {
 	trace_t		trace;
 	vec3_t		offset;
@@ -800,6 +800,65 @@ trace_t SV_ClipMoveToEntity (edict_t *ent, vec3_t start, vec3_t mins, vec3_t max
 		trace.ent = ent;
 
 	return trace;
+}
+
+/*
+==================
+SV_ClipMoveToEntity
+
+cs16q: a Quake BSP only has one clipping hull for player sized boxes, 32x32x56 (hull 1), whatever mins/maxs
+are given.  The CS 1.6 standing player is 32x32x72, so a box that is wider than a point and no wider than
+hull 1 but taller than anything in stock Quake (monsters top out at 64) is traced as a stack of 56 unit slabs,
+each one clipped against hull 1.  The slabs overlap, together they cover the whole box, and hull 1 is exact for
+each of them, so the result is exact for the whole box.  The first (lowest) slab keeps the feet where they were.
+Boxes shorter than 56 (the 36 unit ducking player) cannot be made smaller than hull 1 and are left alone.
+==================
+*/
+#define SV_HULL1_HEIGHT		56
+#define SV_TALLBOX_HEIGHT	64.5	// stock Quake's tallest hull-1 monster is 64
+#define SV_MAX_SLABS		16
+
+trace_t SV_ClipMoveToEntity (edict_t *ent, vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end)
+{
+	trace_t		best, t;
+	vec3_t		smins, smaxs;
+	float		width, bottom;
+	int			n, startsolid, allsolid, inopen, inwater;
+
+	width = maxs[0] - mins[0];
+	if (ent->v.solid != SOLID_BSP || width < 3 || width > 32 || maxs[2] - mins[2] <= SV_TALLBOX_HEIGHT)
+		return SV_ClipMoveToEntityHull (ent, start, mins, maxs, end);
+
+	VectorCopy (mins, smins);
+	VectorCopy (maxs, smaxs);
+	startsolid = allsolid = inopen = inwater = 0;
+
+	for (n = 0, bottom = mins[2] ; ; n++, bottom += SV_HULL1_HEIGHT)
+	{
+		if (bottom > maxs[2] - SV_HULL1_HEIGHT)
+			bottom = maxs[2] - SV_HULL1_HEIGHT;
+		smins[2] = bottom;
+		smaxs[2] = bottom + SV_HULL1_HEIGHT;
+
+		t = SV_ClipMoveToEntityHull (ent, start, smins, smaxs, end);
+		startsolid |= t.startsolid;
+		allsolid |= t.allsolid;
+		inopen |= t.inopen;
+		inwater |= t.inwater;
+		if (n == 0 || t.fraction < best.fraction)
+			best = t;
+
+		if (bottom + SV_HULL1_HEIGHT >= maxs[2] || n + 1 >= SV_MAX_SLABS)
+			break;
+	}
+
+	best.startsolid = startsolid;
+	best.allsolid = allsolid;
+	best.inopen = inopen;
+	best.inwater = inwater;
+	if (best.fraction < 1 || best.startsolid)
+		best.ent = ent;
+	return best;
 }
 
 //===========================================================================

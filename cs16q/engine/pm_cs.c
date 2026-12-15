@@ -2707,3 +2707,33 @@ void PM_Move(playermove_t *ppmove, int server)
 	if (!pmove->multiplayer && pmove->movetype == MOVETYPE_WALK)
 		pmove->friction = 1.0f;
 }
+
+
+/* ---- per-weapon max speed (values from ReGameDLL_CS dlls/weapons.h, *_MAX_SPEED*) ---- */
+float PM_CSWeaponMaxSpeed(int weapon, int zoomed, int shielded)
+{
+	switch (weapon)
+	{
+	case PM_CSW_KNIFE: case PM_CSW_HEGRENADE: case PM_CSW_FLASHBANG: case PM_CSW_SMOKEGRENADE:
+		return shielded ? 180.0f : 250.0f;
+	case PM_CSW_P228: case PM_CSW_GLOCK: case PM_CSW_GLOCK18: case PM_CSW_USP: case PM_CSW_DEAGLE:
+	case PM_CSW_ELITE: case PM_CSW_FIVESEVEN: case PM_CSW_C4: case PM_CSW_MAC10: case PM_CSW_TMP:
+	case PM_CSW_UMP45: case PM_CSW_MP5N:
+		return 250.0f;
+	case PM_CSW_P90:    return 245.0f;
+	case PM_CSW_XM1014: return 240.0f;
+	case PM_CSW_M3:     return 230.0f;
+	case PM_CSW_M4A1:   return 230.0f;
+	case PM_CSW_AUG: case PM_CSW_GALIL: case PM_CSW_FAMAS:
+		return 240.0f;
+	case PM_CSW_SG552:  return zoomed ? 200.0f : 235.0f;
+	case PM_CSW_AK47:   return 221.0f;
+	case PM_CSW_M249:   return 220.0f;
+	case PM_CSW_SCOUT:  return zoomed ? 220.0f : 260.0f;
+	case PM_CSW_AWP:    return zoomed ? 150.0f : 210.0f;
+	case PM_CSW_G3SG1: case PM_CSW_SG550:
+		return zoomed ? 150.0f : 210.0f;
+	default:
+		return 0.0f;
+	}
+}

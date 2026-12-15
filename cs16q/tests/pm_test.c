@@ -15,6 +15,7 @@ static int failures, checks;
 #define CHECK(cond, ...) do { checks++; if (!(cond)) { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static int   have_wall;
+static float client_cap = -1;   /* playermove_t.clientmaxspeed; < 0 = same as sv_maxspeed */
 static float wall_x = 500;
 
 typedef struct { float n[3]; float d; } plane_t;
@@ -102,6 +103,7 @@ static void setup(void)
 	pm.origin[2] = 36.0f;            /* standing, feet on the floor */
 	g = &pm;
 	have_wall = 0;
+	client_cap = -1;
 	PM_Init(&pm);
 }
 
@@ -109,7 +111,8 @@ static void step(float fwd, float side, int buttons)
 {
 	pm.cmd.forwardmove = fwd; pm.cmd.sidemove = side; pm.cmd.buttons = buttons;
 	pm.cmd.msec = (int)(pm.frametime * 1000.0f + 0.5f);
-	pm.maxspeed = pm.clientmaxspeed = mv.maxspeed;
+	pm.maxspeed = mv.maxspeed;
+	pm.clientmaxspeed = client_cap >= 0 ? client_cap : mv.maxspeed;
 	pm.numtouch = 0; pm.nummoveent = 0;
 	PM_Move(&pm, 1);
 	pm.oldbuttons = buttons;
@@ -204,6 +207,34 @@ int main(void)
 	for (i = 0; i < 60; i++) step(0, 0, PM_IN_DUCK);
 	for (i = 0; i < 300; i++) step(400, 0, PM_IN_DUCK);
 	CHECK(hspeed() < 320.0f * 0.4f, "ducked walk speed %f too fast", hspeed());
+
+	/* ---- per-weapon max speed: clientmaxspeed is the weapon limit, the smaller of it and sv_maxspeed wins ---- */
+	CHECK(PM_CSWeaponMaxSpeed(PM_CSW_KNIFE, 0, 0) == 250.0f, "knife speed");
+	CHECK(PM_CSWeaponMaxSpeed(PM_CSW_KNIFE, 0, 1) == 180.0f, "knife with shield");
+	CHECK(PM_CSWeaponMaxSpeed(PM_CSW_AK47, 0, 0) == 221.0f, "ak47 speed");
+	CHECK(PM_CSWeaponMaxSpeed(PM_CSW_AWP, 0, 0) == 210.0f && PM_CSWeaponMaxSpeed(PM_CSW_AWP, 1, 0) == 150.0f, "awp speeds");
+	CHECK(PM_CSWeaponMaxSpeed(PM_CSW_SCOUT, 0, 0) == 260.0f && PM_CSWeaponMaxSpeed(PM_CSW_SCOUT, 1, 0) == 220.0f, "scout speeds");
+	CHECK(PM_CSWeaponMaxSpeed(PM_CSW_SG552, 1, 0) == 200.0f && PM_CSWeaponMaxSpeed(PM_CSW_P90, 0, 0) == 245.0f, "sg552 / p90");
+	CHECK(PM_CSWeaponMaxSpeed(PM_CSW_NONE, 0, 0) == 0.0f && PM_CSWeaponMaxSpeed(99, 0, 0) == 0.0f && PM_CSWeaponMaxSpeed(-1, 0, 0) == 0.0f, "unknown weapon must give 0");
+	for (i = 1; i < PM_CSW_COUNT; i++)
+		CHECK(PM_CSWeaponMaxSpeed(i, 0, 0) >= 210.0f && PM_CSWeaponMaxSpeed(i, 0, 0) <= 260.0f, "weapon %d speed %f out of CS range", i, PM_CSWeaponMaxSpeed(i, 0, 0));
+
+	setup(); settle(); client_cap = 221;
+	for (i = 0; i < 300; i++) step(400, 0, 0);
+	CHECK(hspeed() > 219.0f && hspeed() <= 221.5f, "ak47 walk speed %f, expected ~221", hspeed());
+	setup(); settle(); client_cap = 150;
+	for (i = 0; i < 300; i++) step(400, 400, 0);
+	CHECK(hspeed() <= 150.5f, "scoped diagonal speed %f exceeds 150", hspeed());
+	setup(); settle(); client_cap = 0;          /* 0 = no weapon limit, sv_maxspeed applies */
+	for (i = 0; i < 300; i++) step(400, 0, 0);
+	CHECK(hspeed() > 318.0f && hspeed() <= 320.5f, "unlimited weapon speed %f, expected ~320", hspeed());
+	setup(); settle(); client_cap = 500;        /* a weapon limit above sv_maxspeed cannot raise it */
+	for (i = 0; i < 300; i++) step(400, 0, 0);
+	CHECK(hspeed() <= 320.5f, "weapon cap 500 raised speed to %f", hspeed());
+	setup(); settle(); client_cap = 250;        /* bunnyhop cap follows the limited speed (1.2 x 250) */
+	pm.velocity[0] = 800;
+	step(0, 0, PM_IN_JUMP);
+	CHECK(hspeed() <= 250.0f * 1.2f + 1.0f, "bunnyhop speed %f with a 250 weapon", hspeed());
 
 	/* ---- wall: slide along it, never go through ---- */
 	setup(); have_wall = 1; settle();

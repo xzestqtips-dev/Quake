@@ -982,6 +982,8 @@ void ED_LoadFromFile (char *data)
 PR_LoadProgs
 ===============
 */
+void SV_CSProgsLoaded (void);
+
 void PR_LoadProgs (void)
 {
 	int		i;
@@ -1057,6 +1059,8 @@ void PR_LoadProgs (void)
 
 	for (i=0 ; i<progs->numglobals ; i++)
 		((int *)pr_globals)[i] = LittleLong (((int *)pr_globals)[i]);
+
+	SV_CSProgsLoaded ();	// cs16q: find optional progs fields (.maxspeed)
 }
 
 

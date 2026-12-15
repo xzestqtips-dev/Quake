@@ -172,6 +172,24 @@ typedef struct playermove_s
 	float     (*PM_TraceModel)(physent_t *pe, float *start, float *end, pmtrace_t *trace);
 } playermove_t;
 
+
+/* CS 1.6 weapon ids (ReGameDLL WeaponIdType) */
+enum
+{
+	PM_CSW_NONE, PM_CSW_P228, PM_CSW_GLOCK, PM_CSW_SCOUT, PM_CSW_HEGRENADE, PM_CSW_XM1014, PM_CSW_C4,
+	PM_CSW_MAC10, PM_CSW_AUG, PM_CSW_SMOKEGRENADE, PM_CSW_ELITE, PM_CSW_FIVESEVEN, PM_CSW_UMP45,
+	PM_CSW_SG550, PM_CSW_GALIL, PM_CSW_FAMAS, PM_CSW_USP, PM_CSW_GLOCK18, PM_CSW_AWP, PM_CSW_MP5N,
+	PM_CSW_M249, PM_CSW_M3, PM_CSW_M4A1, PM_CSW_TMP, PM_CSW_G3SG1, PM_CSW_FLASHBANG, PM_CSW_DEAGLE,
+	PM_CSW_SG552, PM_CSW_AK47, PM_CSW_KNIFE, PM_CSW_P90,
+	PM_CSW_COUNT
+};
+
+/* Max player speed while holding a CS weapon (ReGameDLL GetMaxSpeed()): what the game sets as pev->maxspeed and
+ * the engine passes in as playermove_t.clientmaxspeed.  zoomed: scope / zoom FOV active (scout, awp, g3sg1,
+ * sg550, sg552).  shielded: carrying a shield (knife and grenades only).  Returns 0 for an unknown weapon
+ * (= no weapon limit; sv_maxspeed still applies). */
+float PM_CSWeaponMaxSpeed(int weapon, int zoomed, int shielded);
+
 /* Fills the stock CS 1.6 hull sizes (stand 72, duck 36, point) into pm->player_mins/maxs. */
 void PM_SetDefaultHulls(playermove_t *pm);
 /* Fills movevars with CS 1.6 defaults (sv_gravity 800, accelerate 5, airaccelerate 10, ...). */

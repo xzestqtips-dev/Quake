@@ -3,7 +3,7 @@
 GLQuake (id-Software/Quake, GPL) with an SDL3 platform layer. Base for the CS 1.6 port.
 
 Drop this folder into the root of your fork, next to `WinQuake/`. The engine files in `WinQuake/` are
-untouched except for the hooks: `git apply cs16q/patches/0001-studio-hooks.patch` then `0002-hooks.patch`, then `0003-no-quake-data.patch`, then `0004-cs-movement.patch` (from the repo root;
+untouched except for the hooks: `git apply cs16q/patches/0001-studio-hooks.patch` then `0002-hooks.patch`, then `0003-no-quake-data.patch`, then `0004-cs-movement.patch`, then `0005-cs-hulls-speed-jump.patch` (from the repo root;
 adds `mod_studio`, `model_t.studio`, the `IDST` case in `Mod_LoadModel`, and `mod_studio` in `R_StoreEfrags`,
 which would otherwise `Sys_Error` on a studio entity).
 
@@ -23,6 +23,7 @@ which would otherwise `Sys_Error` on a studio entity).
 - `engine/gl_resmenu.c`  CS 1.6 main menu from `resource/GameMenu.res` + `cstrike_english.txt` / `gameui_english.txt`
 - `engine/pm_cs.[ch]`    CS 1.6 player movement: C port of ReGameDLL_CS `pm_shared` (MIT; originally Valve's HL SDK), stock behaviour. Friction, accelerate / air-accelerate (30 wishspeed cap), walk (step-up, edge friction), water, ladder, noclip, fly clip-planes, gravity, jump (no auto-bunnyhop, 1.2x speed cap), duck / unduck, water jump, stuck recovery, fall detection, toss / bounce. Footstep sounds and spectator movement are not ported. No engine dependencies
 - `engine/sv_pm.c`      Quake server glue: fills `playermove_t` from the edict, traces through `SV_Move`, runs `PM_Move`, writes the result back, fires `SV_Impact` for touched entities
+- `tests/hull_test.c`   real `world.c` against a fake BSP: the 72 unit standing hull (stacked hull-1 slabs), ceilings, walls, startsolid (also run by CI)
 - `tests/pm_test.c`     movement checks against a fake floor/wall world (800 gravity, 45 unit jump, 320 max speed, 384 bunnyhop cap, duck hull and view height) + 300k-step fuzz under ASAN/UBSan (also run by CI)
 - `tests/studio_test.c`  synthetic models + mutation fuzz under ASAN/UBSan (also run by CI)
 - `CMakeLists.txt`       desktop build (source lists live in `sources.cmake`, shared with Android)
@@ -138,6 +139,22 @@ Syntax-checked against id-Software/Quake WinQuake headers + gl4es + SDL3 headers
 - Cvars: `cs_move` (1 = CS movement, 0 = stock Quake), `sv_airaccelerate` 10, `sv_wateraccelerate` 10, `sv_waterfriction` 1, `sv_stepsize` 18.
   Defaults changed to CS 1.6 values: `sv_accelerate` 5, `sv_stopspeed` 75, `cl_forwardspeed` / `cl_backspeed` / `cl_sidespeed` 400, `cl_movespeedkey` 0.52 (+speed = walk).
 - Duck: new `+duck` / `-duck` command, sent as bit 2 of the move buttons byte and read into `.button1`. The touch DUCK button is bound to it.
-- Hulls: stand 32x32x72 (view 17), duck 32x32x36 (view 12), as in CS. Quake BSP (v29) only has Quake's 56 unit hull, so world collision
-  uses that hull aligned at the feet; entity collision uses the real boxes. Real 72 / 36 unit world hulls arrive with the BSP30 glue.
-- Not covered by tests here: the glue (`sv_pm.c`) needs the full engine; per-weapon max speed (CS slows you by weapon) is not there yet, `sv_maxspeed` applies to everyone.
+- Hulls: stand 32x32x72 (view 17), duck 32x32x36 (view 12), as in CS. A Quake BSP (v29) only has Quake's 32x32x56 hull 1, so
+  `SV_ClipMoveToEntity` (`world.c`) traces any box that is at most 32 wide and taller than 64 (stock Quake's tallest is 64) as a stack
+  of overlapping 56 unit slabs, each clipped against hull 1. Hull 1 is exact for each slab, so the standing 72 unit player is exact against
+  world and brush entities (doors, plats), for `SV_Move`, `SV_TestEntityPosition` and pushers alike. The 36 unit duck box cannot be made
+  smaller than hull 1: it keeps the feet in place but its head collides as if 56 tall, so a ceiling lower than 56 above the floor blocks a
+  ducked player on a Quake map. Real 36 / 72 unit hulls in the BSP arrive with the BSP30 glue. `tests/hull_test.c` runs the real `world.c`
+  against a fake BSP (floor, ceiling, wall) and checks the slab result against two explicit hull-1 traces (CI runs it).
+- Max speed per weapon: `pm.maxspeed` is `sv_maxspeed`, `pm.clientmaxspeed` is the weapon limit and `pm_cs.c` takes the smaller (0 = no weapon limit).
+  If the loaded `progs.dat` declares a float field `.maxspeed`, the game sets it (CS's `pev->maxspeed`: > 0 limit, 0 none); the engine looks the
+  field up by name on every progs load, so no `progdefs.h` / CRC change. Without that field (stock progs) the Quake weapon is mapped to a CS weapon
+  of similar weight, a stand-in until the CS game code exists: axe 250 (knife), shotgun 230 (M3), super shotgun 240 (XM1014), nailgun 250 (MP5),
+  super nailgun 220 (M249), grenade launcher 240 (Galil), rocket launcher 210 (SG550), lightning 221 (AK-47); `cs_weaponspeed 0` turns that off.
+  `PM_CSWeaponMaxSpeed(weapon, zoomed, shielded)` has the real CS 1.6 values (ReGameDLL `*_MAX_SPEED*`: scoped AWP 150, scout 260 / 220, shield knife 180, ...)
+  for the game code to use.
+- Quake's QuakeC jump: `SV_Physics_Client` hides `.button2` from `PlayerPreThink` on frames where `pm_cs.c` moved the player, then restores it.
+  Without that, stock `PlayerJump` jumped a second time (+270 and the jump sound) on landing with jump held, which is auto-bunnyhop. Nothing in `progs.dat` needs to change.
+- Flag bits: Quake's `FL_JUMPRELEASED` (4096) is GoldSrc's `FL_FROZEN` (stock `PlayerPreThink` sets it every frame jump is not held, and `pm_cs.c` treats FROZEN as
+  "ignore all input"); Quake's 1<<20 is GoldSrc's `FL_ONTRAIN`. `sv_pm.c` keeps both out of `pm.flags` and puts them back after the move. A game that wants to freeze players sets `.maxspeed` to 1 (or `movetype` none).
+- Not covered by tests here: the glue (`sv_pm.c`) needs the full engine; it is only syntax-checked against the real WinQuake headers.
