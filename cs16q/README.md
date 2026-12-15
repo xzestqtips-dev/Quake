@@ -3,7 +3,7 @@
 GLQuake (id-Software/Quake, GPL) with an SDL3 platform layer. Base for the CS 1.6 port.
 
 Drop this folder into the root of your fork, next to `WinQuake/`. The engine files in `WinQuake/` are
-untouched except for the hooks: `git apply cs16q/patches/0001-studio-hooks.patch` then `0002-hooks.patch`, then `0003-no-quake-data.patch`, then `0004-cs-movement.patch`, then `0005-cs-hulls-speed-jump.patch` (from the repo root;
+untouched except for the hooks: `git apply cs16q/patches/0001-studio-hooks.patch` then `0002-hooks.patch`, then `0003-no-quake-data.patch`, then `0004-cs-movement.patch`, then `0005-cs-hulls-speed-jump.patch`, then `0006-cs-weapons.patch` (from the repo root;
 adds `mod_studio`, `model_t.studio`, the `IDST` case in `Mod_LoadModel`, and `mod_studio` in `R_StoreEfrags`,
 which would otherwise `Sys_Error` on a studio entity).
 
@@ -23,6 +23,9 @@ which would otherwise `Sys_Error` on a studio entity).
 - `engine/gl_resmenu.c`  CS 1.6 main menu from `resource/GameMenu.res` + `cstrike_english.txt` / `gameui_english.txt`
 - `engine/pm_cs.[ch]`    CS 1.6 player movement: C port of ReGameDLL_CS `pm_shared` (MIT; originally Valve's HL SDK), stock behaviour. Friction, accelerate / air-accelerate (30 wishspeed cap), walk (step-up, edge friction), water, ladder, noclip, fly clip-planes, gravity, jump (no auto-bunnyhop, 1.2x speed cap), duck / unduck, water jump, stuck recovery, fall detection, toss / bounce. Footstep sounds and spectator movement are not ported. No engine dependencies
 - `engine/sv_pm.c`      Quake server glue: fills `playermove_t` from the edict, traces through `SV_Move`, runs `PM_Move`, writes the result back, fires `SV_Impact` for touched entities
+- `engine/wpn_cs.[ch]`  CS 1.6 weapon rules: table of all 25 weapons (guns + knife), fire rate, semi/auto, magazine + reserve, reload, draw delay, scope, accuracy + spread per state (air / moving / standing / ducking), view punch, range falloff, hitgroup multipliers, armor absorption, simplified wall penetration. No engine dependencies
+- `engine/sv_wpn.c`     Quake server glue for the above (traces with `SV_Move`, damage through the progs' `T_Damage`, ammo on the HUD, commands, view model precache)
+- `tests/wpn_test.c`    weapon checks + 300k-step fuzz under ASAN/UBSan (also run by CI)
 - `tests/hull_test.c`   real `world.c` against a fake BSP: the 72 unit standing hull (stacked hull-1 slabs), ceilings, walls, startsolid (also run by CI)
 - `tests/pm_test.c`     movement checks against a fake floor/wall world (800 gravity, 45 unit jump, 320 max speed, 384 bunnyhop cap, duck hull and view height) + 300k-step fuzz under ASAN/UBSan (also run by CI)
 - `tests/studio_test.c`  synthetic models + mutation fuzz under ASAN/UBSan (also run by CI)
@@ -158,3 +161,23 @@ Syntax-checked against id-Software/Quake WinQuake headers + gl4es + SDL3 headers
 - Flag bits: Quake's `FL_JUMPRELEASED` (4096) is GoldSrc's `FL_FROZEN` (stock `PlayerPreThink` sets it every frame jump is not held, and `pm_cs.c` treats FROZEN as
   "ignore all input"); Quake's 1<<20 is GoldSrc's `FL_ONTRAIN`. `sv_pm.c` keeps both out of `pm.flags` and puts them back after the move. A game that wants to freeze players sets `.maxspeed` to 1 (or `movetype` none).
 - Not covered by tests here: the glue (`sv_pm.c`) needs the full engine; it is only syntax-checked against the real WinQuake headers.
+
+## CS 1.6 weapon logic
+`0006-cs-weapons.patch` hooks `sv_wpn.c` into the server: `SV_Physics_Client` calls `SV_CSWeaponFrame` first (think, fire, trace, damage) and
+hides `.button0` from the progs so QuakeC never fires its own weapons; `SV_ReadClientMove` passes the attack bit; `SV_SpawnServer` calls `SV_CSPrecache`.
+- Players spawn with knife + USP. Commands (run on the server for the issuing client; the local console forwards them): `cs_give <name|id>` (not in deathmatch
+  unless privileged), `cs_use <name|id>`, `cs_reload`, `cs_scope`, `cs_weapons`. Bind them, e.g. `bind r cs_reload`, `bind mouse2 cs_scope`, `bind 1 "cs_use ak47"`.
+  Cvar `cs_wpn 0` gives the weapons back to the progs.
+- Fire: `Wpn_PrimaryAttack` returns one aim vector per pellet (spread from air / move / stand / duck + accuracy); each is a `SV_Move` point trace from the eyes.
+  Bodies stop the bullet and take `Wpn_RawDamage` (range falloff, hitgroup) then `Wpn_ArmorDamage`. Quake has no hitboxes, so the hitgroup comes from the height of the hit
+  on the entity's box: top 15% head (x4), down to 62% chest, 45% stomach (x1.25), below that legs (x0.75). Walls: up to 4 are passed if `Wpn_Penetrate` allows.
+- Damage goes through `T_Damage(targ, attacker, attacker, dmg)` from the loaded progs (kills, frags, pain). CS armor is applied by the engine on `.armorvalue`; `.armortype`
+  is switched off around the call so Quake armor does not absorb twice. Without `T_Damage` in the progs the health is reduced directly.
+- Max speed: `pm.clientmaxspeed` follows `Wpn_MaxSpeed` (scoped values included) unless the progs declare `.maxspeed`, which still wins.
+- HUD: `.currentammo` = magazine, `.ammo_shells` = reserve, view punch in `.punchangle`.
+- View models: `models/v_<weapon>.mdl` (`v_mp5.mdl` for the MP5) are precached if the file exists and set in `.weaponmodel` when the weapon changes.
+- Numbers are stock CS 1.6 as best remembered for the first ten weapons; the other 15 (and every spread coefficient) are approximations. Check them against ReGameDLL before trusting them.
+- Not done: view model animation triggers (`R_StudioTrigger` is not called from the server yet), firing sounds, the scope overlay / FOV, muzzle flash, bullet decals, shields,
+  grenades, C4, silencer / burst / glock mode switches, buy system, real shell-by-shell shotgun reload (approximated as reload time per missing shell), real material-based
+  penetration, drop / pick up of weapons. The glue is syntax-checked against the real WinQuake headers but has not been run with a real `progs.dat`:
+  stock QuakeC may overwrite `.currentammo` / `.weaponmodel` after the hook.

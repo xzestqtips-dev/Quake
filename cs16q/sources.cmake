@@ -20,7 +20,9 @@ set(CS16Q_PLATFORM
   # CS 1.6 menu from GameMenu.res + language files
   ${CMAKE_CURRENT_LIST_DIR}/engine/kv.c ${CMAKE_CURRENT_LIST_DIR}/engine/gl_resmenu.c
   # CS 1.6 player movement (ReGameDLL_CS pm_shared port) + Quake server glue
-  ${CMAKE_CURRENT_LIST_DIR}/engine/pm_cs.c ${CMAKE_CURRENT_LIST_DIR}/engine/sv_pm.c)
+  ${CMAKE_CURRENT_LIST_DIR}/engine/pm_cs.c ${CMAKE_CURRENT_LIST_DIR}/engine/sv_pm.c
+  # CS 1.6 weapon logic (no engine dependencies)
+  ${CMAKE_CURRENT_LIST_DIR}/engine/wpn_cs.c ${CMAKE_CURRENT_LIST_DIR}/engine/sv_wpn.c)
 set(CS16Q_DEFS GLQUAKE id386=0)
 # Quake is 1996 C: old-style declarations, tentative definitions, and assembly paths we do not use.
 # The -Wno flags keep clang (Android NDK) from turning old pointer/int sloppiness into hard errors.

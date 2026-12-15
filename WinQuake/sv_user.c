@@ -378,6 +378,7 @@ the angle fields specify an exact angular motion in degrees
 ===================
 */
 qboolean SV_CSMoveWanted (edict_t *ent);
+void SV_CSAttackInput (int clientnum, int attack);
 void SV_CSMove (edict_t *ent, usercmd_t *ucmd, int clientnum);
 
 void SV_ClientThink (void)
@@ -473,6 +474,7 @@ void SV_ReadClientMove (usercmd_t *move)
 // read buttons
 	bits = MSG_ReadByte ();
 	host_client->edict->v.button0 = bits & 1;
+	SV_CSAttackInput (host_client - svs.clients, bits & 1);	// cs16q: CS weapons read the attack bit themselves
 	host_client->edict->v.button2 = (bits & 2)>>1;
 	host_client->edict->v.button1 = (bits & 4)>>2;	// cs16q: duck
 

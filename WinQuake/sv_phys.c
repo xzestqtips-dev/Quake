@@ -1058,6 +1058,7 @@ Player character actions
 */
 qboolean SV_CSMoveConsume (int clientnum);
 qboolean SV_CSMoveActive (int clientnum);
+void SV_CSWeaponFrame (edict_t *ent, int clientnum);
 
 void SV_Physics_Client (edict_t	*ent, int num)
 {
@@ -1066,6 +1067,8 @@ void SV_Physics_Client (edict_t	*ent, int num)
 
 	if ( ! svs.clients[num-1].active )
 		return;		// unconnected slot
+
+	SV_CSWeaponFrame (ent, num-1);	// cs16q: CS 1.6 weapons (firing, reload, damage); hides the attack bit from the progs
 
 //
 // call standard client pre-think

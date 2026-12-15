@@ -34,6 +34,7 @@ SV_Init
 ===============
 */
 void SV_CSInit (void);
+void SV_CSPrecache (void);
 
 void SV_Init (void)
 {
@@ -1181,6 +1182,9 @@ void SV_SpawnServer (char *server)
 	ED_LoadFromFile (sv.worldmodel->entities);
 
 	sv.active = true;
+
+// cs16q: view models of the CS weapons (only the files that exist)
+	SV_CSPrecache ();
 
 // all setup is completed, any further precache statements are errors
 	sv.state = ss_active;

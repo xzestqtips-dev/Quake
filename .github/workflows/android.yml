@@ -34,6 +34,12 @@ jobs:
             -Ics16q/engine cs16q/engine/pm_cs.c cs16q/tests/pm_test.c -lm -o pm_test
           ./pm_test
 
+      - name: CS weapon logic tests
+        run: |
+          gcc -std=gnu89 -g -O1 -fsanitize=address,undefined \
+            -Ics16q/engine cs16q/engine/wpn_cs.c cs16q/tests/wpn_test.c -lm -o wpn_test
+          ./wpn_test
+
       - name: CS hull tests (real world.c against a fake BSP)
         run: |
           gcc -std=gnu89 -g -O1 -Wall -Wno-unused -fsanitize=address,undefined -fno-sanitize-recover=undefined \

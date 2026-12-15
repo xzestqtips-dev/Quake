@@ -19,6 +19,8 @@ cvar_t	cs_weaponspeed     = {"cs_weaponspeed", "1"};	// 1: Quake weapons slow yo
 
 extern	cvar_t	sv_gravity, sv_friction, sv_edgefriction, sv_stopspeed, sv_maxspeed, sv_accelerate, sv_maxvelocity;
 void SV_Impact (edict_t *e1, edict_t *e2);
+void SV_CSWeaponInit (void);
+float SV_CSWeaponMaxSpeed (int clientnum);
 
 typedef struct
 {
@@ -177,6 +179,11 @@ static float SV_CSMaxSpeed (edict_t *ent)
 		v = ((float *)&ent->v)[pm_maxspeed_ofs];
 		return (v > 0) ? v : 0;
 	}
+	// the CS weapon in hand (sv_wpn.c), if CS weapons drive this player
+	v = SV_CSWeaponMaxSpeed (NUM_FOR_EDICT (ent) - 1);
+	if (v >= 0)
+		return v;
+
 	if (!cs_weaponspeed.value)
 		return 0;
 
@@ -211,6 +218,7 @@ void SV_CSInit (void)
 	Cvar_RegisterVariable (&sv_waterfriction);
 	Cvar_RegisterVariable (&sv_stepsize);
 	Cvar_RegisterVariable (&cs_weaponspeed);
+	SV_CSWeaponInit ();
 }
 
 static void PMG_Setup (void)

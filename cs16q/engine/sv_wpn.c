@@ -1,0 +1,457 @@
+/*
+ * sv_wpn.c - glue between Quake's server and the CS 1.6 weapon logic in wpn_cs.c.
+ *
+ * SV_CSWeaponInit()        registers cvar + commands (called from SV_CSInit)
+ * SV_CSPrecache()          precaches models/v_<weapon>.mdl for every weapon whose file exists (before the server goes active)
+ * SV_CSAttackInput()       the client's attack bit, kept here so QuakeC never sees button0 (it would fire its own weapons)
+ * SV_CSWeaponFrame()       per player, per server frame: think, fire, trace, damage
+ * SV_CSWeaponMaxSpeed()    speed limit of the weapon in hand, -1 if CS weapons are not driving this player
+ *
+ * Damage goes through the progs' T_Damage so kills, scores and pain sounds still work; CS armor is applied here
+ * and Quake's own armor is switched off around the call.
+ *
+ * Cvar cs_wpn 0 returns the player to the progs' weapons.
+ * Commands: cs_give <weapon>, cs_use <weapon>, cs_reload, cs_scope, cs_weapons
+ */
+#include "quakedef.h"
+#include "pm_cs.h"
+#include "wpn_cs.h"
+
+cvar_t	cs_wpn = {"cs_wpn", "1"};
+
+dfunction_t *ED_FindFunction (char *name);
+
+typedef struct
+{
+	int				init;
+	int				dead;
+	float			lasttime;
+	int				attack;			// client's attack bit
+	int				wantreload;
+	int				lastweapon;
+	int				model_ofs[WPN_MAXID];	// string offsets of the view models, 0 = not available
+	unsigned int	seed;
+	wpn_player_t	p;
+} wslot_t;
+
+static wslot_t	slots[MAX_SCOREBOARD];
+static char		*viewmodel[WPN_MAXID];	// precached names, NULL = none
+
+static const char *SV_CSViewModelFile (const wpn_def_t *w)
+{
+	// the model files drop the "navy" of the MP5 and are otherwise the class name without "weapon_"
+	if (w->id == WPN_MP5N)
+		return "mp5";
+	return w->name + 7;
+}
+
+/*
+==================
+SV_CSPrecache: called right before sv.state = ss_active.
+Only models that exist on the search path are precached, so a missing file costs nothing.
+==================
+*/
+void SV_CSPrecache (void)
+{
+	int			id, slot;
+	char		name[64];
+	FILE		*f;
+	char		*copy;
+	const wpn_def_t	*w;
+
+	memset (viewmodel, 0, sizeof(viewmodel));
+	if (!cs_wpn.value)
+		return;
+	for (id = 1; id < WPN_MAXID; id++)
+	{
+		w = Wpn_Def (id);
+		if (!w)
+			continue;
+		sprintf (name, "models/v_%s.mdl", SV_CSViewModelFile (w));
+		COM_FOpenFile (name, &f);
+		if (!f)
+			continue;
+		fclose (f);
+		for (slot = 0; slot < MAX_MODELS && sv.model_precache[slot]; slot++)
+			if (!strcmp (sv.model_precache[slot], name))
+				break;
+		if (slot >= MAX_MODELS)
+			continue;		// table full
+		if (!sv.model_precache[slot])
+		{
+			copy = Hunk_AllocName (strlen (name) + 1, "wpnmdl");
+			strcpy (copy, name);
+			sv.model_precache[slot] = copy;
+			sv.models[slot] = Mod_ForName (copy, true);
+		}
+		viewmodel[id] = sv.model_precache[slot];
+	}
+}
+
+static void SV_CSSetViewModel (edict_t *ent, wslot_t *s)
+{
+	char	*m = (s->p.weapon > 0 && s->p.weapon < WPN_MAXID) ? viewmodel[s->p.weapon] : NULL;
+	long	d;
+
+	if (!m)
+	{
+		ent->v.weaponmodel = 0;		// the empty string (pr_strings[0])
+		return;
+	}
+	d = (long)(m - pr_strings);
+	if (d <= 0 || d > 0x7fffffff)
+	{
+		Con_DPrintf ("SV_CSSetViewModel: string offset out of range\n");
+		return;
+	}
+	ent->v.weaponmodel = (int)d;
+}
+
+void SV_CSAttackInput (int clientnum, int attack)
+{
+	if (clientnum < 0 || clientnum >= MAX_SCOREBOARD)
+		return;
+	slots[clientnum].attack = attack;
+}
+
+float SV_CSWeaponMaxSpeed (int clientnum)
+{
+	wslot_t	*s;
+
+	if (!cs_wpn.value || clientnum < 0 || clientnum >= MAX_SCOREBOARD)
+		return -1;
+	s = &slots[clientnum];
+	if (!s->init || !s->p.weapon)
+		return -1;
+	return Wpn_MaxSpeed (&s->p);
+}
+
+/*
+==================
+Damage: through the progs' T_Damage(targ, inflictor, attacker, damage); without it the health is reduced directly.
+==================
+*/
+static void SV_CSTakeDamage (edict_t *targ, edict_t *attacker, float dmg)
+{
+	dfunction_t	*f;
+	int			oself, oother;
+
+	if (dmg <= 0)
+		return;
+	f = ED_FindFunction ("T_Damage");
+	if (!f)
+	{
+		targ->v.health -= dmg;
+		return;
+	}
+	oself = pr_global_struct->self;
+	oother = pr_global_struct->other;
+	pr_global_struct->self = EDICT_TO_PROG (attacker);
+	pr_global_struct->other = EDICT_TO_PROG (targ);
+	G_INT(OFS_PARM0) = EDICT_TO_PROG (targ);
+	G_INT(OFS_PARM1) = EDICT_TO_PROG (attacker);
+	G_INT(OFS_PARM2) = EDICT_TO_PROG (attacker);
+	G_FLOAT(OFS_PARM3) = dmg;
+	PR_ExecuteProgram (f - pr_functions);
+	pr_global_struct->self = oself;
+	pr_global_struct->other = oother;
+}
+
+static int SV_CSHitGroup (edict_t *targ, vec3_t hitpos)
+{
+	float	h, frac;
+
+	h = targ->v.maxs[2] - targ->v.mins[2];
+	if (h <= 0)
+		return HITGROUP_CHEST;
+	frac = (hitpos[2] - (targ->v.origin[2] + targ->v.mins[2])) / h;
+	if (frac >= 0.85f)	return HITGROUP_HEAD;
+	if (frac >= 0.62f)	return HITGROUP_CHEST;
+	if (frac >= 0.45f)	return HITGROUP_STOMACH;
+	return HITGROUP_LEFTLEG;
+}
+
+static void SV_CSDamageEntity (edict_t *attacker, edict_t *targ, const wpn_def_t *w, float dist, float power, vec3_t hitpos)
+{
+	int		hg, protects, savedtype;
+	float	dmg, hp, al, armor;
+
+	hg = SV_CSHitGroup (targ, hitpos);
+	dmg = Wpn_RawDamage (w, hg, dist, power);
+	armor = targ->v.armorvalue;
+	protects = (((int)targ->v.flags & FL_CLIENT) && hg != HITGROUP_LEFTLEG && hg != HITGROUP_RIGHTLEG) ? 1 : 0;
+	Wpn_ArmorDamage (dmg, w->armorratio, armor, protects, &hp, &al);
+
+	targ->v.armorvalue = armor - al > 0 ? armor - al : 0;
+	savedtype = (int)targ->v.armortype;
+	targ->v.armortype = 0;			// the progs must not absorb a second time
+	SV_CSTakeDamage (targ, attacker, hp);
+	targ->v.armortype = targ->v.armorvalue > 0 ? savedtype : 0;
+
+	SV_StartParticle (hitpos, vec3_origin, 73, 20);
+}
+
+static void SV_CSGunshotEffect (vec3_t pos)
+{
+	if (sv.datagram.cursize > sv.datagram.maxsize - 16)
+		return;
+	MSG_WriteByte (&sv.datagram, svc_temp_entity);
+	MSG_WriteByte (&sv.datagram, TE_GUNSHOT);
+	MSG_WriteCoord (&sv.datagram, pos[0]);
+	MSG_WriteCoord (&sv.datagram, pos[1]);
+	MSG_WriteCoord (&sv.datagram, pos[2]);
+}
+
+/*
+==================
+One bullet: trace, damage what it hits, and for walls try to pass through (up to 4 walls).
+==================
+*/
+static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, vec3_t dir)
+{
+	float	power = 1.0f, travelled = 0, left;
+	int		walls, step;
+	vec3_t	org, end, p;
+	trace_t	tr;
+
+	VectorCopy (start, org);
+	for (walls = 0; walls < 5; walls++)
+	{
+		left = w->range - travelled;
+		if (left <= 1.0f)
+			break;
+		VectorMA (org, left, dir, end);
+		tr = SV_Move (org, vec3_origin, vec3_origin, end, MOVE_NORMAL, attacker);
+		travelled += tr.fraction * left;
+		if (tr.fraction >= 1.0f)
+			break;
+
+		if (tr.ent && tr.ent != sv.edicts && tr.ent->v.takedamage)
+		{
+			SV_CSDamageEntity (attacker, tr.ent, w, travelled, power, tr.endpos);
+			break;			// bullets stop in bodies
+		}
+
+		SV_CSGunshotEffect (tr.endpos);
+		if (w->penetration <= 0)
+			break;
+		// find where the wall ends along the line
+		for (step = 1; step <= 64; step++)
+		{
+			VectorMA (tr.endpos, (float)step, dir, p);
+			if (SV_PointContents (p) != CONTENTS_SOLID)
+				break;
+		}
+		if (step > 64)
+			break;
+		power = Wpn_Penetrate (w, power, (float)step, 0);
+		if (power <= 0.05f)
+			break;
+		travelled += (float)step;
+		VectorMA (tr.endpos, (float)step + 0.5f, dir, org);
+	}
+}
+
+static void SV_CSInitLoadout (edict_t *ent, wslot_t *s)
+{
+	unsigned int seed = s->seed;
+
+	memset (s, 0, sizeof(*s));
+	s->seed = seed ? seed : (unsigned int)(NUM_FOR_EDICT (ent) * 2654435761u + 1);
+	Wpn_Reset (&s->p);
+	Wpn_Give (&s->p, WPN_KNIFE);
+	Wpn_Give (&s->p, WPN_USP);
+	Wpn_Select (&s->p, WPN_USP, (float)sv.time);
+	s->p.nextattack = (float)sv.time;
+	s->init = 1;
+}
+
+static void SV_CSUpdateHud (edict_t *ent, wslot_t *s)
+{
+	const wpn_def_t	*w = Wpn_Def (s->p.weapon);
+
+	if (!w || w->clipsize <= 0)
+	{
+		ent->v.currentammo = 0;
+		ent->v.ammo_shells = 0;
+		return;
+	}
+	ent->v.currentammo = s->p.clip[w->id];
+	ent->v.ammo_shells = s->p.ammo[w->ammotype];
+}
+
+void SV_CSWeaponFrame (edict_t *ent, int clientnum)
+{
+	wslot_t			*s;
+	const wpn_def_t	*w;
+	wpn_input_t		in;
+	wpn_shot_t		shot;
+	vec3_t			start;
+	float			now;
+	int				i;
+
+	if (!cs_wpn.value || clientnum < 0 || clientnum >= MAX_SCOREBOARD)
+		return;
+	s = &slots[clientnum];
+	now = (float)sv.time;
+
+	if (ent->v.health <= 0)
+	{
+		s->dead = 1;
+		return;			// dead players: the progs handle respawn
+	}
+	if (!s->init || s->dead || now < s->lasttime)
+		SV_CSInitLoadout (ent, s);
+	s->lasttime = now;
+
+	ent->v.button0 = 0;	// the progs never see the attack bit
+	w = Wpn_Def (s->p.weapon);
+	if (!w)
+		return;
+
+	memset (&in, 0, sizeof(in));
+	AngleVectors (ent->v.v_angle, in.forward, in.right, in.up);
+	in.speed2d = (float)sqrt (ent->v.velocity[0] * ent->v.velocity[0] + ent->v.velocity[1] * ent->v.velocity[1]);
+	in.onground = ((int)ent->v.flags & FL_ONGROUND) != 0;
+	in.ducking = ((int)ent->v.flags & PM_FL_DUCKING) != 0;
+	in.attack = s->attack;
+
+	Wpn_Think (&s->p, now);
+	if (s->wantreload)
+	{
+		Wpn_Reload (&s->p, now);
+		s->wantreload = 0;
+	}
+	if (in.attack && w->clipsize > 0 && s->p.clip[w->id] <= 0 && s->p.reloaddone <= 0)
+		Wpn_Reload (&s->p, now);		// auto reload on an empty magazine
+
+	if (Wpn_PrimaryAttack (&s->p, &in, now, &s->seed, &shot))
+	{
+		VectorAdd (ent->v.origin, ent->v.view_ofs, start);
+		for (i = 0; i < shot.count; i++)
+			SV_CSBullet (ent, w, start, shot.dir[i]);
+		ent->v.punchangle[0] = s->p.punch[0];
+		ent->v.punchangle[1] = s->p.punch[1];
+	}
+
+	if (s->lastweapon != s->p.weapon)
+	{
+		s->lastweapon = s->p.weapon;
+		SV_CSSetViewModel (ent, s);
+	}
+	SV_CSUpdateHud (ent, s);
+}
+
+/*
+==================
+Commands (run on the server for the issuing client; from the local console they are forwarded)
+==================
+*/
+static int SV_CSWeaponFromArg (char *arg)
+{
+	const wpn_def_t	*w;
+	char			name[40];
+	int				n;
+
+	if (!arg[0])
+		return 0;
+	if (arg[0] >= '0' && arg[0] <= '9')
+	{
+		n = atoi (arg);
+		return Wpn_Def (n) ? n : 0;
+	}
+	w = Wpn_DefByName (arg);
+	if (!w)
+	{
+		sprintf (name, "weapon_%.30s", arg);
+		w = Wpn_DefByName (name);
+	}
+	return w ? w->id : 0;
+}
+
+static wslot_t *SV_CSCmdSlot (void)
+{
+	int		n;
+
+	if (cmd_source == src_command)
+	{
+		Cmd_ForwardToServer ();
+		return NULL;
+	}
+	if (!cs_wpn.value)
+		return NULL;
+	n = host_client - svs.clients;
+	if (n < 0 || n >= MAX_SCOREBOARD || !slots[n].init)
+		return NULL;
+	return &slots[n];
+}
+
+static void CS_Give_f (void)
+{
+	wslot_t	*s = SV_CSCmdSlot ();
+	int		id;
+
+	if (!s)
+		return;
+	if (pr_global_struct->deathmatch && !host_client->privileged)
+		return;
+	id = SV_CSWeaponFromArg (Cmd_Argv (1));
+	if (!id)
+	{
+		SV_ClientPrintf ("cs_give: unknown weapon (see cs_weapons)\n");
+		return;
+	}
+	Wpn_Give (&s->p, id);
+	Wpn_Select (&s->p, id, (float)sv.time);
+}
+
+static void CS_Use_f (void)
+{
+	wslot_t	*s = SV_CSCmdSlot ();
+	int		id;
+
+	if (!s)
+		return;
+	id = SV_CSWeaponFromArg (Cmd_Argv (1));
+	if (!id || !Wpn_Select (&s->p, id, (float)sv.time))
+		SV_ClientPrintf ("cs_use: you do not have that weapon\n");
+}
+
+static void CS_Reload_f (void)
+{
+	wslot_t	*s = SV_CSCmdSlot ();
+
+	if (s)
+		s->wantreload = 1;
+}
+
+static void CS_Scope_f (void)
+{
+	wslot_t	*s = SV_CSCmdSlot ();
+
+	if (s)
+		Wpn_Scope (&s->p, (float)sv.time);
+}
+
+static void CS_Weapons_f (void)
+{
+	int				id;
+	const wpn_def_t	*w;
+
+	for (id = 1; id < WPN_MAXID; id++)
+	{
+		w = Wpn_Def (id);
+		if (w)
+			Con_Printf ("%2d  %s\n", id, w->name + 7);
+	}
+}
+
+void SV_CSWeaponInit (void)
+{
+	Cvar_RegisterVariable (&cs_wpn);
+	Cmd_AddCommand ("cs_give", CS_Give_f);
+	Cmd_AddCommand ("cs_use", CS_Use_f);
+	Cmd_AddCommand ("cs_reload", CS_Reload_f);
+	Cmd_AddCommand ("cs_scope", CS_Scope_f);
+	Cmd_AddCommand ("cs_weapons", CS_Weapons_f);
+}

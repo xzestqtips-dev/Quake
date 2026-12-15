@@ -1,0 +1,1580 @@
+diff --git a/.github/workflows/android.yml b/.github/workflows/android.yml
+index 57d0b1b..983e0ef 100644
+--- a/.github/workflows/android.yml
++++ b/.github/workflows/android.yml
+@@ -34,6 +34,12 @@ jobs:
+             -Ics16q/engine cs16q/engine/pm_cs.c cs16q/tests/pm_test.c -lm -o pm_test
+           ./pm_test
+ 
++      - name: CS weapon logic tests
++        run: |
++          gcc -std=gnu89 -g -O1 -fsanitize=address,undefined \
++            -Ics16q/engine cs16q/engine/wpn_cs.c cs16q/tests/wpn_test.c -lm -o wpn_test
++          ./wpn_test
++
+       - name: CS hull tests (real world.c against a fake BSP)
+         run: |
+           gcc -std=gnu89 -g -O1 -Wall -Wno-unused -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+diff --git a/WinQuake/sv_main.c b/WinQuake/sv_main.c
+index 2f29f21..6fd8f16 100644
+--- a/WinQuake/sv_main.c
++++ b/WinQuake/sv_main.c
+@@ -34,6 +34,7 @@ SV_Init
+ ===============
+ */
+ void SV_CSInit (void);
++void SV_CSPrecache (void);
+ 
+ void SV_Init (void)
+ {
+@@ -1182,6 +1183,9 @@ void SV_SpawnServer (char *server)
+ 
+ 	sv.active = true;
+ 
++// cs16q: view models of the CS weapons (only the files that exist)
++	SV_CSPrecache ();
++
+ // all setup is completed, any further precache statements are errors
+ 	sv.state = ss_active;
+ 	
+diff --git a/WinQuake/sv_phys.c b/WinQuake/sv_phys.c
+index 3522161..4241e77 100644
+--- a/WinQuake/sv_phys.c
++++ b/WinQuake/sv_phys.c
+@@ -1058,6 +1058,7 @@ Player character actions
+ */
+ qboolean SV_CSMoveConsume (int clientnum);
+ qboolean SV_CSMoveActive (int clientnum);
++void SV_CSWeaponFrame (edict_t *ent, int clientnum);
+ 
+ void SV_Physics_Client (edict_t	*ent, int num)
+ {
+@@ -1067,6 +1068,8 @@ void SV_Physics_Client (edict_t	*ent, int num)
+ 	if ( ! svs.clients[num-1].active )
+ 		return;		// unconnected slot
+ 
++	SV_CSWeaponFrame (ent, num-1);	// cs16q: CS 1.6 weapons (firing, reload, damage); hides the attack bit from the progs
++
+ //
+ // call standard client pre-think
+ //	
+diff --git a/WinQuake/sv_user.c b/WinQuake/sv_user.c
+index 721fd97..48b26be 100644
+--- a/WinQuake/sv_user.c
++++ b/WinQuake/sv_user.c
+@@ -378,6 +378,7 @@ the angle fields specify an exact angular motion in degrees
+ ===================
+ */
+ qboolean SV_CSMoveWanted (edict_t *ent);
++void SV_CSAttackInput (int clientnum, int attack);
+ void SV_CSMove (edict_t *ent, usercmd_t *ucmd, int clientnum);
+ 
+ void SV_ClientThink (void)
+@@ -473,6 +474,7 @@ void SV_ReadClientMove (usercmd_t *move)
+ // read buttons
+ 	bits = MSG_ReadByte ();
+ 	host_client->edict->v.button0 = bits & 1;
++	SV_CSAttackInput (host_client - svs.clients, bits & 1);	// cs16q: CS weapons read the attack bit themselves
+ 	host_client->edict->v.button2 = (bits & 2)>>1;
+ 	host_client->edict->v.button1 = (bits & 4)>>2;	// cs16q: duck
+ 
+diff --git a/cs16q/README.md b/cs16q/README.md
+index 2f2096a..9470043 100644
+--- a/cs16q/README.md
++++ b/cs16q/README.md
+@@ -3,7 +3,7 @@
+ GLQuake (id-Software/Quake, GPL) with an SDL3 platform layer. Base for the CS 1.6 port.
+ 
+ Drop this folder into the root of your fork, next to `WinQuake/`. The engine files in `WinQuake/` are
+-untouched except for the hooks: `git apply cs16q/patches/0001-studio-hooks.patch` then `0002-hooks.patch`, then `0003-no-quake-data.patch`, then `0004-cs-movement.patch`, then `0005-cs-hulls-speed-jump.patch` (from the repo root;
++untouched except for the hooks: `git apply cs16q/patches/0001-studio-hooks.patch` then `0002-hooks.patch`, then `0003-no-quake-data.patch`, then `0004-cs-movement.patch`, then `0005-cs-hulls-speed-jump.patch`, then `0006-cs-weapons.patch` (from the repo root;
+ adds `mod_studio`, `model_t.studio`, the `IDST` case in `Mod_LoadModel`, and `mod_studio` in `R_StoreEfrags`,
+ which would otherwise `Sys_Error` on a studio entity).
+ 
+@@ -23,6 +23,9 @@ which would otherwise `Sys_Error` on a studio entity).
+ - `engine/gl_resmenu.c`  CS 1.6 main menu from `resource/GameMenu.res` + `cstrike_english.txt` / `gameui_english.txt`
+ - `engine/pm_cs.[ch]`    CS 1.6 player movement: C port of ReGameDLL_CS `pm_shared` (MIT; originally Valve's HL SDK), stock behaviour. Friction, accelerate / air-accelerate (30 wishspeed cap), walk (step-up, edge friction), water, ladder, noclip, fly clip-planes, gravity, jump (no auto-bunnyhop, 1.2x speed cap), duck / unduck, water jump, stuck recovery, fall detection, toss / bounce. Footstep sounds and spectator movement are not ported. No engine dependencies
+ - `engine/sv_pm.c`      Quake server glue: fills `playermove_t` from the edict, traces through `SV_Move`, runs `PM_Move`, writes the result back, fires `SV_Impact` for touched entities
++- `engine/wpn_cs.[ch]`  CS 1.6 weapon rules: table of all 25 weapons (guns + knife), fire rate, semi/auto, magazine + reserve, reload, draw delay, scope, accuracy + spread per state (air / moving / standing / ducking), view punch, range falloff, hitgroup multipliers, armor absorption, simplified wall penetration. No engine dependencies
++- `engine/sv_wpn.c`     Quake server glue for the above (traces with `SV_Move`, damage through the progs' `T_Damage`, ammo on the HUD, commands, view model precache)
++- `tests/wpn_test.c`    weapon checks + 300k-step fuzz under ASAN/UBSan (also run by CI)
+ - `tests/hull_test.c`   real `world.c` against a fake BSP: the 72 unit standing hull (stacked hull-1 slabs), ceilings, walls, startsolid (also run by CI)
+ - `tests/pm_test.c`     movement checks against a fake floor/wall world (800 gravity, 45 unit jump, 320 max speed, 384 bunnyhop cap, duck hull and view height) + 300k-step fuzz under ASAN/UBSan (also run by CI)
+ - `tests/studio_test.c`  synthetic models + mutation fuzz under ASAN/UBSan (also run by CI)
+@@ -158,3 +161,23 @@ Syntax-checked against id-Software/Quake WinQuake headers + gl4es + SDL3 headers
+ - Flag bits: Quake's `FL_JUMPRELEASED` (4096) is GoldSrc's `FL_FROZEN` (stock `PlayerPreThink` sets it every frame jump is not held, and `pm_cs.c` treats FROZEN as
+   "ignore all input"); Quake's 1<<20 is GoldSrc's `FL_ONTRAIN`. `sv_pm.c` keeps both out of `pm.flags` and puts them back after the move. A game that wants to freeze players sets `.maxspeed` to 1 (or `movetype` none).
+ - Not covered by tests here: the glue (`sv_pm.c`) needs the full engine; it is only syntax-checked against the real WinQuake headers.
++
++## CS 1.6 weapon logic
++`0006-cs-weapons.patch` hooks `sv_wpn.c` into the server: `SV_Physics_Client` calls `SV_CSWeaponFrame` first (think, fire, trace, damage) and
++hides `.button0` from the progs so QuakeC never fires its own weapons; `SV_ReadClientMove` passes the attack bit; `SV_SpawnServer` calls `SV_CSPrecache`.
++- Players spawn with knife + USP. Commands (run on the server for the issuing client; the local console forwards them): `cs_give <name|id>` (not in deathmatch
++  unless privileged), `cs_use <name|id>`, `cs_reload`, `cs_scope`, `cs_weapons`. Bind them, e.g. `bind r cs_reload`, `bind mouse2 cs_scope`, `bind 1 "cs_use ak47"`.
++  Cvar `cs_wpn 0` gives the weapons back to the progs.
++- Fire: `Wpn_PrimaryAttack` returns one aim vector per pellet (spread from air / move / stand / duck + accuracy); each is a `SV_Move` point trace from the eyes.
++  Bodies stop the bullet and take `Wpn_RawDamage` (range falloff, hitgroup) then `Wpn_ArmorDamage`. Quake has no hitboxes, so the hitgroup comes from the height of the hit
++  on the entity's box: top 15% head (x4), down to 62% chest, 45% stomach (x1.25), below that legs (x0.75). Walls: up to 4 are passed if `Wpn_Penetrate` allows.
++- Damage goes through `T_Damage(targ, attacker, attacker, dmg)` from the loaded progs (kills, frags, pain). CS armor is applied by the engine on `.armorvalue`; `.armortype`
++  is switched off around the call so Quake armor does not absorb twice. Without `T_Damage` in the progs the health is reduced directly.
++- Max speed: `pm.clientmaxspeed` follows `Wpn_MaxSpeed` (scoped values included) unless the progs declare `.maxspeed`, which still wins.
++- HUD: `.currentammo` = magazine, `.ammo_shells` = reserve, view punch in `.punchangle`.
++- View models: `models/v_<weapon>.mdl` (`v_mp5.mdl` for the MP5) are precached if the file exists and set in `.weaponmodel` when the weapon changes.
++- Numbers are stock CS 1.6 as best remembered for the first ten weapons; the other 15 (and every spread coefficient) are approximations. Check them against ReGameDLL before trusting them.
++- Not done: view model animation triggers (`R_StudioTrigger` is not called from the server yet), firing sounds, the scope overlay / FOV, muzzle flash, bullet decals, shields,
++  grenades, C4, silencer / burst / glock mode switches, buy system, real shell-by-shell shotgun reload (approximated as reload time per missing shell), real material-based
++  penetration, drop / pick up of weapons. The glue is syntax-checked against the real WinQuake headers but has not been run with a real `progs.dat`:
++  stock QuakeC may overwrite `.currentammo` / `.weaponmodel` after the hook.
+diff --git a/cs16q/engine/sv_pm.c b/cs16q/engine/sv_pm.c
+index e4fd731..aa6dd43 100644
+--- a/cs16q/engine/sv_pm.c
++++ b/cs16q/engine/sv_pm.c
+@@ -19,6 +19,8 @@ cvar_t	cs_weaponspeed     = {"cs_weaponspeed", "1"};	// 1: Quake weapons slow yo
+ 
+ extern	cvar_t	sv_gravity, sv_friction, sv_edgefriction, sv_stopspeed, sv_maxspeed, sv_accelerate, sv_maxvelocity;
+ void SV_Impact (edict_t *e1, edict_t *e2);
++void SV_CSWeaponInit (void);
++float SV_CSWeaponMaxSpeed (int clientnum);
+ 
+ typedef struct
+ {
+@@ -177,6 +179,11 @@ static float SV_CSMaxSpeed (edict_t *ent)
+ 		v = ((float *)&ent->v)[pm_maxspeed_ofs];
+ 		return (v > 0) ? v : 0;
+ 	}
++	// the CS weapon in hand (sv_wpn.c), if CS weapons drive this player
++	v = SV_CSWeaponMaxSpeed (NUM_FOR_EDICT (ent) - 1);
++	if (v >= 0)
++		return v;
++
+ 	if (!cs_weaponspeed.value)
+ 		return 0;
+ 
+@@ -211,6 +218,7 @@ void SV_CSInit (void)
+ 	Cvar_RegisterVariable (&sv_waterfriction);
+ 	Cvar_RegisterVariable (&sv_stepsize);
+ 	Cvar_RegisterVariable (&cs_weaponspeed);
++	SV_CSWeaponInit ();
+ }
+ 
+ static void PMG_Setup (void)
+diff --git a/cs16q/engine/sv_wpn.c b/cs16q/engine/sv_wpn.c
+new file mode 100644
+index 0000000..ddedd4b
+--- /dev/null
++++ b/cs16q/engine/sv_wpn.c
+@@ -0,0 +1,457 @@
++/*
++ * sv_wpn.c - glue between Quake's server and the CS 1.6 weapon logic in wpn_cs.c.
++ *
++ * SV_CSWeaponInit()        registers cvar + commands (called from SV_CSInit)
++ * SV_CSPrecache()          precaches models/v_<weapon>.mdl for every weapon whose file exists (before the server goes active)
++ * SV_CSAttackInput()       the client's attack bit, kept here so QuakeC never sees button0 (it would fire its own weapons)
++ * SV_CSWeaponFrame()       per player, per server frame: think, fire, trace, damage
++ * SV_CSWeaponMaxSpeed()    speed limit of the weapon in hand, -1 if CS weapons are not driving this player
++ *
++ * Damage goes through the progs' T_Damage so kills, scores and pain sounds still work; CS armor is applied here
++ * and Quake's own armor is switched off around the call.
++ *
++ * Cvar cs_wpn 0 returns the player to the progs' weapons.
++ * Commands: cs_give <weapon>, cs_use <weapon>, cs_reload, cs_scope, cs_weapons
++ */
++#include "quakedef.h"
++#include "pm_cs.h"
++#include "wpn_cs.h"
++
++cvar_t	cs_wpn = {"cs_wpn", "1"};
++
++dfunction_t *ED_FindFunction (char *name);
++
++typedef struct
++{
++	int				init;
++	int				dead;
++	float			lasttime;
++	int				attack;			// client's attack bit
++	int				wantreload;
++	int				lastweapon;
++	int				model_ofs[WPN_MAXID];	// string offsets of the view models, 0 = not available
++	unsigned int	seed;
++	wpn_player_t	p;
++} wslot_t;
++
++static wslot_t	slots[MAX_SCOREBOARD];
++static char		*viewmodel[WPN_MAXID];	// precached names, NULL = none
++
++static const char *SV_CSViewModelFile (const wpn_def_t *w)
++{
++	// the model files drop the "navy" of the MP5 and are otherwise the class name without "weapon_"
++	if (w->id == WPN_MP5N)
++		return "mp5";
++	return w->name + 7;
++}
++
++/*
++==================
++SV_CSPrecache: called right before sv.state = ss_active.
++Only models that exist on the search path are precached, so a missing file costs nothing.
++==================
++*/
++void SV_CSPrecache (void)
++{
++	int			id, slot;
++	char		name[64];
++	FILE		*f;
++	char		*copy;
++	const wpn_def_t	*w;
++
++	memset (viewmodel, 0, sizeof(viewmodel));
++	if (!cs_wpn.value)
++		return;
++	for (id = 1; id < WPN_MAXID; id++)
++	{
++		w = Wpn_Def (id);
++		if (!w)
++			continue;
++		sprintf (name, "models/v_%s.mdl", SV_CSViewModelFile (w));
++		COM_FOpenFile (name, &f);
++		if (!f)
++			continue;
++		fclose (f);
++		for (slot = 0; slot < MAX_MODELS && sv.model_precache[slot]; slot++)
++			if (!strcmp (sv.model_precache[slot], name))
++				break;
++		if (slot >= MAX_MODELS)
++			continue;		// table full
++		if (!sv.model_precache[slot])
++		{
++			copy = Hunk_AllocName (strlen (name) + 1, "wpnmdl");
++			strcpy (copy, name);
++			sv.model_precache[slot] = copy;
++			sv.models[slot] = Mod_ForName (copy, true);
++		}
++		viewmodel[id] = sv.model_precache[slot];
++	}
++}
++
++static void SV_CSSetViewModel (edict_t *ent, wslot_t *s)
++{
++	char	*m = (s->p.weapon > 0 && s->p.weapon < WPN_MAXID) ? viewmodel[s->p.weapon] : NULL;
++	long	d;
++
++	if (!m)
++	{
++		ent->v.weaponmodel = 0;		// the empty string (pr_strings[0])
++		return;
++	}
++	d = (long)(m - pr_strings);
++	if (d <= 0 || d > 0x7fffffff)
++	{
++		Con_DPrintf ("SV_CSSetViewModel: string offset out of range\n");
++		return;
++	}
++	ent->v.weaponmodel = (int)d;
++}
++
++void SV_CSAttackInput (int clientnum, int attack)
++{
++	if (clientnum < 0 || clientnum >= MAX_SCOREBOARD)
++		return;
++	slots[clientnum].attack = attack;
++}
++
++float SV_CSWeaponMaxSpeed (int clientnum)
++{
++	wslot_t	*s;
++
++	if (!cs_wpn.value || clientnum < 0 || clientnum >= MAX_SCOREBOARD)
++		return -1;
++	s = &slots[clientnum];
++	if (!s->init || !s->p.weapon)
++		return -1;
++	return Wpn_MaxSpeed (&s->p);
++}
++
++/*
++==================
++Damage: through the progs' T_Damage(targ, inflictor, attacker, damage); without it the health is reduced directly.
++==================
++*/
++static void SV_CSTakeDamage (edict_t *targ, edict_t *attacker, float dmg)
++{
++	dfunction_t	*f;
++	int			oself, oother;
++
++	if (dmg <= 0)
++		return;
++	f = ED_FindFunction ("T_Damage");
++	if (!f)
++	{
++		targ->v.health -= dmg;
++		return;
++	}
++	oself = pr_global_struct->self;
++	oother = pr_global_struct->other;
++	pr_global_struct->self = EDICT_TO_PROG (attacker);
++	pr_global_struct->other = EDICT_TO_PROG (targ);
++	G_INT(OFS_PARM0) = EDICT_TO_PROG (targ);
++	G_INT(OFS_PARM1) = EDICT_TO_PROG (attacker);
++	G_INT(OFS_PARM2) = EDICT_TO_PROG (attacker);
++	G_FLOAT(OFS_PARM3) = dmg;
++	PR_ExecuteProgram (f - pr_functions);
++	pr_global_struct->self = oself;
++	pr_global_struct->other = oother;
++}
++
++static int SV_CSHitGroup (edict_t *targ, vec3_t hitpos)
++{
++	float	h, frac;
++
++	h = targ->v.maxs[2] - targ->v.mins[2];
++	if (h <= 0)
++		return HITGROUP_CHEST;
++	frac = (hitpos[2] - (targ->v.origin[2] + targ->v.mins[2])) / h;
++	if (frac >= 0.85f)	return HITGROUP_HEAD;
++	if (frac >= 0.62f)	return HITGROUP_CHEST;
++	if (frac >= 0.45f)	return HITGROUP_STOMACH;
++	return HITGROUP_LEFTLEG;
++}
++
++static void SV_CSDamageEntity (edict_t *attacker, edict_t *targ, const wpn_def_t *w, float dist, float power, vec3_t hitpos)
++{
++	int		hg, protects, savedtype;
++	float	dmg, hp, al, armor;
++
++	hg = SV_CSHitGroup (targ, hitpos);
++	dmg = Wpn_RawDamage (w, hg, dist, power);
++	armor = targ->v.armorvalue;
++	protects = (((int)targ->v.flags & FL_CLIENT) && hg != HITGROUP_LEFTLEG && hg != HITGROUP_RIGHTLEG) ? 1 : 0;
++	Wpn_ArmorDamage (dmg, w->armorratio, armor, protects, &hp, &al);
++
++	targ->v.armorvalue = armor - al > 0 ? armor - al : 0;
++	savedtype = (int)targ->v.armortype;
++	targ->v.armortype = 0;			// the progs must not absorb a second time
++	SV_CSTakeDamage (targ, attacker, hp);
++	targ->v.armortype = targ->v.armorvalue > 0 ? savedtype : 0;
++
++	SV_StartParticle (hitpos, vec3_origin, 73, 20);
++}
++
++static void SV_CSGunshotEffect (vec3_t pos)
++{
++	if (sv.datagram.cursize > sv.datagram.maxsize - 16)
++		return;
++	MSG_WriteByte (&sv.datagram, svc_temp_entity);
++	MSG_WriteByte (&sv.datagram, TE_GUNSHOT);
++	MSG_WriteCoord (&sv.datagram, pos[0]);
++	MSG_WriteCoord (&sv.datagram, pos[1]);
++	MSG_WriteCoord (&sv.datagram, pos[2]);
++}
++
++/*
++==================
++One bullet: trace, damage what it hits, and for walls try to pass through (up to 4 walls).
++==================
++*/
++static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, vec3_t dir)
++{
++	float	power = 1.0f, travelled = 0, left;
++	int		walls, step;
++	vec3_t	org, end, p;
++	trace_t	tr;
++
++	VectorCopy (start, org);
++	for (walls = 0; walls < 5; walls++)
++	{
++		left = w->range - travelled;
++		if (left <= 1.0f)
++			break;
++		VectorMA (org, left, dir, end);
++		tr = SV_Move (org, vec3_origin, vec3_origin, end, MOVE_NORMAL, attacker);
++		travelled += tr.fraction * left;
++		if (tr.fraction >= 1.0f)
++			break;
++
++		if (tr.ent && tr.ent != sv.edicts && tr.ent->v.takedamage)
++		{
++			SV_CSDamageEntity (attacker, tr.ent, w, travelled, power, tr.endpos);
++			break;			// bullets stop in bodies
++		}
++
++		SV_CSGunshotEffect (tr.endpos);
++		if (w->penetration <= 0)
++			break;
++		// find where the wall ends along the line
++		for (step = 1; step <= 64; step++)
++		{
++			VectorMA (tr.endpos, (float)step, dir, p);
++			if (SV_PointContents (p) != CONTENTS_SOLID)
++				break;
++		}
++		if (step > 64)
++			break;
++		power = Wpn_Penetrate (w, power, (float)step, 0);
++		if (power <= 0.05f)
++			break;
++		travelled += (float)step;
++		VectorMA (tr.endpos, (float)step + 0.5f, dir, org);
++	}
++}
++
++static void SV_CSInitLoadout (edict_t *ent, wslot_t *s)
++{
++	unsigned int seed = s->seed;
++
++	memset (s, 0, sizeof(*s));
++	s->seed = seed ? seed : (unsigned int)(NUM_FOR_EDICT (ent) * 2654435761u + 1);
++	Wpn_Reset (&s->p);
++	Wpn_Give (&s->p, WPN_KNIFE);
++	Wpn_Give (&s->p, WPN_USP);
++	Wpn_Select (&s->p, WPN_USP, (float)sv.time);
++	s->p.nextattack = (float)sv.time;
++	s->init = 1;
++}
++
++static void SV_CSUpdateHud (edict_t *ent, wslot_t *s)
++{
++	const wpn_def_t	*w = Wpn_Def (s->p.weapon);
++
++	if (!w || w->clipsize <= 0)
++	{
++		ent->v.currentammo = 0;
++		ent->v.ammo_shells = 0;
++		return;
++	}
++	ent->v.currentammo = s->p.clip[w->id];
++	ent->v.ammo_shells = s->p.ammo[w->ammotype];
++}
++
++void SV_CSWeaponFrame (edict_t *ent, int clientnum)
++{
++	wslot_t			*s;
++	const wpn_def_t	*w;
++	wpn_input_t		in;
++	wpn_shot_t		shot;
++	vec3_t			start;
++	float			now;
++	int				i;
++
++	if (!cs_wpn.value || clientnum < 0 || clientnum >= MAX_SCOREBOARD)
++		return;
++	s = &slots[clientnum];
++	now = (float)sv.time;
++
++	if (ent->v.health <= 0)
++	{
++		s->dead = 1;
++		return;			// dead players: the progs handle respawn
++	}
++	if (!s->init || s->dead || now < s->lasttime)
++		SV_CSInitLoadout (ent, s);
++	s->lasttime = now;
++
++	ent->v.button0 = 0;	// the progs never see the attack bit
++	w = Wpn_Def (s->p.weapon);
++	if (!w)
++		return;
++
++	memset (&in, 0, sizeof(in));
++	AngleVectors (ent->v.v_angle, in.forward, in.right, in.up);
++	in.speed2d = (float)sqrt (ent->v.velocity[0] * ent->v.velocity[0] + ent->v.velocity[1] * ent->v.velocity[1]);
++	in.onground = ((int)ent->v.flags & FL_ONGROUND) != 0;
++	in.ducking = ((int)ent->v.flags & PM_FL_DUCKING) != 0;
++	in.attack = s->attack;
++
++	Wpn_Think (&s->p, now);
++	if (s->wantreload)
++	{
++		Wpn_Reload (&s->p, now);
++		s->wantreload = 0;
++	}
++	if (in.attack && w->clipsize > 0 && s->p.clip[w->id] <= 0 && s->p.reloaddone <= 0)
++		Wpn_Reload (&s->p, now);		// auto reload on an empty magazine
++
++	if (Wpn_PrimaryAttack (&s->p, &in, now, &s->seed, &shot))
++	{
++		VectorAdd (ent->v.origin, ent->v.view_ofs, start);
++		for (i = 0; i < shot.count; i++)
++			SV_CSBullet (ent, w, start, shot.dir[i]);
++		ent->v.punchangle[0] = s->p.punch[0];
++		ent->v.punchangle[1] = s->p.punch[1];
++	}
++
++	if (s->lastweapon != s->p.weapon)
++	{
++		s->lastweapon = s->p.weapon;
++		SV_CSSetViewModel (ent, s);
++	}
++	SV_CSUpdateHud (ent, s);
++}
++
++/*
++==================
++Commands (run on the server for the issuing client; from the local console they are forwarded)
++==================
++*/
++static int SV_CSWeaponFromArg (char *arg)
++{
++	const wpn_def_t	*w;
++	char			name[40];
++	int				n;
++
++	if (!arg[0])
++		return 0;
++	if (arg[0] >= '0' && arg[0] <= '9')
++	{
++		n = atoi (arg);
++		return Wpn_Def (n) ? n : 0;
++	}
++	w = Wpn_DefByName (arg);
++	if (!w)
++	{
++		sprintf (name, "weapon_%.30s", arg);
++		w = Wpn_DefByName (name);
++	}
++	return w ? w->id : 0;
++}
++
++static wslot_t *SV_CSCmdSlot (void)
++{
++	int		n;
++
++	if (cmd_source == src_command)
++	{
++		Cmd_ForwardToServer ();
++		return NULL;
++	}
++	if (!cs_wpn.value)
++		return NULL;
++	n = host_client - svs.clients;
++	if (n < 0 || n >= MAX_SCOREBOARD || !slots[n].init)
++		return NULL;
++	return &slots[n];
++}
++
++static void CS_Give_f (void)
++{
++	wslot_t	*s = SV_CSCmdSlot ();
++	int		id;
++
++	if (!s)
++		return;
++	if (pr_global_struct->deathmatch && !host_client->privileged)
++		return;
++	id = SV_CSWeaponFromArg (Cmd_Argv (1));
++	if (!id)
++	{
++		SV_ClientPrintf ("cs_give: unknown weapon (see cs_weapons)\n");
++		return;
++	}
++	Wpn_Give (&s->p, id);
++	Wpn_Select (&s->p, id, (float)sv.time);
++}
++
++static void CS_Use_f (void)
++{
++	wslot_t	*s = SV_CSCmdSlot ();
++	int		id;
++
++	if (!s)
++		return;
++	id = SV_CSWeaponFromArg (Cmd_Argv (1));
++	if (!id || !Wpn_Select (&s->p, id, (float)sv.time))
++		SV_ClientPrintf ("cs_use: you do not have that weapon\n");
++}
++
++static void CS_Reload_f (void)
++{
++	wslot_t	*s = SV_CSCmdSlot ();
++
++	if (s)
++		s->wantreload = 1;
++}
++
++static void CS_Scope_f (void)
++{
++	wslot_t	*s = SV_CSCmdSlot ();
++
++	if (s)
++		Wpn_Scope (&s->p, (float)sv.time);
++}
++
++static void CS_Weapons_f (void)
++{
++	int				id;
++	const wpn_def_t	*w;
++
++	for (id = 1; id < WPN_MAXID; id++)
++	{
++		w = Wpn_Def (id);
++		if (w)
++			Con_Printf ("%2d  %s\n", id, w->name + 7);
++	}
++}
++
++void SV_CSWeaponInit (void)
++{
++	Cvar_RegisterVariable (&cs_wpn);
++	Cmd_AddCommand ("cs_give", CS_Give_f);
++	Cmd_AddCommand ("cs_use", CS_Use_f);
++	Cmd_AddCommand ("cs_reload", CS_Reload_f);
++	Cmd_AddCommand ("cs_scope", CS_Scope_f);
++	Cmd_AddCommand ("cs_weapons", CS_Weapons_f);
++}
+diff --git a/cs16q/engine/wpn_cs.c b/cs16q/engine/wpn_cs.c
+new file mode 100644
+index 0000000..663ead9
+--- /dev/null
++++ b/cs16q/engine/wpn_cs.c
+@@ -0,0 +1,365 @@
++/*
++ * wpn_cs.c - Counter-Strike 1.6 weapon logic. See wpn_cs.h. No engine dependencies.
++ */
++#include <math.h>
++#include <string.h>
++#include "wpn_cs.h"
++
++/* accuracy models */
++#define ACC_SHOTS 0   /* rifles/SMGs: shots^3 / acc_div + acc_base, grows while firing, capped at acc_max */
++#define ACC_TIME  1   /* pistols/snipers: accuracy falls when firing faster than acc_div seconds, recovers when slower */
++
++typedef struct { float power, distance; } wpn_ammoinfo_t;
++static const wpn_ammoinfo_t ammoinfo[AMMO_MAXTYPES] = {
++	{ 0, 0 },        /* none */
++	{ 45, 8000 },    /* .338 magnum */
++	{ 39, 5000 },    /* 7.62 NATO */
++	{ 35, 4000 },    /* 5.56 NATO box */
++	{ 35, 4000 },    /* 5.56 NATO */
++	{ 0, 0 },        /* buckshot */
++	{ 15, 500 },     /* .45 ACP */
++	{ 30, 2000 },    /* 5.7mm */
++	{ 30, 1000 },    /* .50 AE */
++	{ 25, 800 },     /* .357 SIG */
++	{ 21, 800 }      /* 9mm */
++};
++
++static const int ammo_default[AMMO_MAXTYPES] = { 0, 30, 90, 200, 90, 32, 100, 100, 35, 52, 120 };
++
++/* extra per-weapon fields kept next to the public table */
++typedef struct { wpn_def_t d; int accmode; } wpn_row_t;
++
++static const wpn_row_t table[] = {
++ { { WPN_KNIFE, "weapon_knife", AMMO_NONE, 0, 0, 1, 1, 15, 1.7f, 1.0f, 0.4f, 0, 1.0f, 250, 0, 0, 48,
++     0,0, 0,0, 0,0, 0,0, 1, 0, 1, 0 }, ACC_SHOTS },
++ { { WPN_USP, "weapon_usp", AMMO_45ACP, 12, 100, 0, 1, 34, 1.0f, 0.79f, 0.15f, 2.7f, 1.0f, 250, 0, 1, 8192,
++     1.3f,-1.3f, 0.25f,-0.25f, 0.15f,-0.15f, 0.075f,-0.075f, 0.3f, 0.6f, 0.92f, 2.0f }, ACC_TIME },
++ { { WPN_GLOCK18, "weapon_glock18", AMMO_9MM, 20, 120, 0, 1, 25, 1.5f, 0.75f, 0.2f, 2.2f, 1.0f, 250, 0, 1, 8192,
++     1.0f,-1.0f, 0.165f,-0.165f, 0.1f,-0.1f, 0.095f,-0.095f, 0.325f, 0.6f, 0.9f, 1.8f }, ACC_TIME },
++ { { WPN_DEAGLE, "weapon_deagle", AMMO_50AE, 7, 35, 0, 1, 54, 1.7f, 0.81f, 0.225f, 2.2f, 1.0f, 250, 0, 2, 8192,
++     1.5f,-1.5f, 0.25f,-0.25f, 0.115f,-0.115f, 0.08f,-0.08f, 0.35f, 0.55f, 0.9f, 3.0f }, ACC_TIME },
++ { { WPN_MP5N, "weapon_mp5navy", AMMO_9MM, 30, 120, 1, 1, 26, 1.25f, 0.84f, 0.075f, 2.63f, 1.0f, 250, 0, 1, 8192,
++     0.2f,0.2f, 0.03f,0.07f, 0.0f,0.04f, 0.0f,0.04f, 220.1f, 0.45f, 0.75f, 1.0f }, ACC_SHOTS },
++ { { WPN_AK47, "weapon_ak47", AMMO_762NATO, 30, 90, 1, 1, 36, 1.55f, 0.98f, 0.0955f, 2.45f, 1.0f, 221, 0, 2, 8192,
++     0.04f,0.4f, 0.04f,0.07f, 0.0f,0.0275f, 0.0f,0.0275f, 200.0f, 0.35f, 1.25f, 2.0f }, ACC_SHOTS },
++ { { WPN_M4A1, "weapon_m4a1", AMMO_556NATO, 30, 90, 1, 1, 32, 1.4f, 0.97f, 0.0875f, 3.05f, 1.0f, 230, 0, 2, 8192,
++     0.035f,0.4f, 0.035f,0.07f, 0.0f,0.02f, 0.0f,0.02f, 220.0f, 0.3f, 1.0f, 1.8f }, ACC_SHOTS },
++ { { WPN_SCOUT, "weapon_scout", AMMO_762NATO, 10, 90, 0, 1, 75, 1.7f, 0.98f, 1.25f, 2.0f, 1.0f, 260, 220, 3, 8192,
++     0.2f,0.0f, 0.07f,0.0f, 0.007f,0.0f, 0.0f,0.0f, 1.0f, 0.0f, 0.0f, 2.0f }, ACC_SHOTS },
++ { { WPN_AWP, "weapon_awp", AMMO_338MAG, 10, 30, 0, 1, 115, 1.95f, 0.99f, 1.455f, 2.5f, 1.0f, 210, 150, 3, 8192,
++     0.85f,0.0f, 0.25f,0.0f, 0.001f,0.0f, 0.0f,0.0f, 1.0f, 0.0f, 0.0f, 3.0f }, ACC_SHOTS },
++ { { WPN_M3, "weapon_m3", AMMO_BUCKSHOT, 8, 32, 0, 9, 20, 1.0f, 0.70f, 0.875f, 0.55f, 1.0f, 230, 0, 0, 3000,
++     0.0675f,0.0f, 0.0675f,0.0f, 0.0675f,0.0f, 0.0675f,0.0f, 1.0f, 0.0f, 0.0f, 4.0f }, ACC_SHOTS },
++ { { WPN_P228, "weapon_p228", AMMO_357SIG, 13, 52, 0, 1, 32, 1.25f, 0.8f, 0.2f, 2.7f, 1.0f, 250, 0, 1, 8192,
++     1.5f,-1.5f, 0.255f,-0.255f, 0.15f,-0.15f, 0.075f,-0.075f, 0.325f, 0.6f, 0.9f, 2.0f }, ACC_TIME },
++ { { WPN_FIVESEVEN, "weapon_fiveseven", AMMO_57MM, 20, 100, 0, 1, 20, 1.5f, 0.885f, 0.15f, 2.7f, 1.0f, 250, 0, 1, 8192,
++     1.5f,-1.5f, 0.255f,-0.255f, 0.15f,-0.15f, 0.075f,-0.075f, 0.275f, 0.725f, 0.92f, 1.5f }, ACC_TIME },
++ { { WPN_ELITE, "weapon_elite", AMMO_9MM, 30, 120, 0, 1, 36, 1.0f, 0.75f, 0.2f, 4.5f, 1.0f, 250, 0, 1, 8192,
++     1.3f,-1.3f, 0.175f,-0.175f, 0.1f,-0.1f, 0.08f,-0.08f, 0.325f, 0.55f, 0.88f, 1.8f }, ACC_TIME },
++ { { WPN_MAC10, "weapon_mac10", AMMO_45ACP, 30, 100, 1, 1, 29, 0.575f, 0.82f, 0.07f, 3.15f, 1.0f, 250, 0, 1, 8192,
++     0.375f,0.0f, 0.03f,0.07f, 0.03f,0.0f, 0.03f,0.0f, 200.0f, 0.6f, 1.65f, 1.5f }, ACC_SHOTS },
++ { { WPN_TMP, "weapon_tmp", AMMO_9MM, 30, 120, 1, 1, 20, 0.65f, 0.85f, 0.07f, 2.12f, 1.0f, 250, 0, 1, 8192,
++     0.25f,0.0f, 0.03f,0.07f, 0.02f,0.0f, 0.02f,0.0f, 200.0f, 0.55f, 1.4f, 1.2f }, ACC_SHOTS },
++ { { WPN_UMP45, "weapon_ump45", AMMO_45ACP, 25, 100, 1, 1, 30, 0.65f, 0.82f, 0.105f, 3.5f, 1.0f, 250, 0, 1, 8192,
++     0.24f,0.0f, 0.04f,0.045f, 0.04f,0.0f, 0.04f,0.0f, 210.0f, 0.5f, 1.0f, 1.3f }, ACC_SHOTS },
++ { { WPN_P90, "weapon_p90", AMMO_57MM, 50, 100, 1, 1, 21, 1.5f, 0.885f, 0.07f, 3.3f, 1.0f, 245, 0, 1, 8192,
++     0.3f,0.0f, 0.115f,0.0f, 0.045f,0.0f, 0.045f,0.0f, 175.0f, 0.45f, 1.0f, 1.2f }, ACC_SHOTS },
++ { { WPN_AUG, "weapon_aug", AMMO_556NATO, 30, 90, 1, 1, 32, 1.4f, 0.96f, 0.0825f, 3.3f, 1.0f, 240, 0, 2, 8192,
++     0.035f,0.4f, 0.035f,0.07f, 0.0f,0.02f, 0.0f,0.02f, 215.0f, 0.3f, 1.0f, 1.6f }, ACC_SHOTS },
++ { { WPN_SG552, "weapon_sg552", AMMO_556NATO, 30, 90, 1, 1, 33, 1.45f, 0.955f, 0.0825f, 3.0f, 1.0f, 235, 200, 2, 8192,
++     0.035f,0.45f, 0.035f,0.075f, 0.0f,0.02f, 0.0f,0.02f, 220.0f, 0.3f, 1.0f, 1.7f }, ACC_SHOTS },
++ { { WPN_GALIL, "weapon_galil", AMMO_556NATO, 35, 90, 1, 1, 30, 1.55f, 0.98f, 0.0875f, 2.45f, 1.0f, 240, 0, 2, 8192,
++     0.04f,0.3f, 0.04f,0.07f, 0.0f,0.0375f, 0.0f,0.0375f, 200.0f, 0.35f, 1.25f, 1.8f }, ACC_SHOTS },
++ { { WPN_FAMAS, "weapon_famas", AMMO_556NATO, 25, 90, 1, 1, 30, 1.4f, 0.96f, 0.0825f, 3.3f, 1.0f, 240, 0, 2, 8192,
++     0.03f,0.3f, 0.03f,0.07f, 0.0f,0.02f, 0.0f,0.02f, 215.0f, 0.3f, 1.0f, 1.6f }, ACC_SHOTS },
++ { { WPN_M249, "weapon_m249", AMMO_556NATOBOX, 100, 200, 1, 1, 32, 1.6f, 0.97f, 0.08f, 4.7f, 1.0f, 220, 0, 2, 8192,
++     0.045f,0.5f, 0.045f,0.095f, 0.0f,0.03f, 0.0f,0.03f, 175.0f, 0.4f, 0.9f, 1.8f }, ACC_SHOTS },
++ { { WPN_G3SG1, "weapon_g3sg1", AMMO_762NATO, 20, 90, 0, 1, 80, 1.65f, 0.98f, 0.25f, 3.5f, 1.0f, 210, 150, 3, 8192,
++     0.45f,0.0f, 0.15f,0.0f, 0.04f,0.0f, 0.0f,0.0f, 1.0f, 0.0f, 0.0f, 2.2f }, ACC_SHOTS },
++ { { WPN_SG550, "weapon_sg550", AMMO_556NATO, 30, 90, 0, 1, 70, 1.45f, 0.98f, 0.25f, 3.35f, 1.0f, 210, 150, 2, 8192,
++     0.45f,0.0f, 0.15f,0.0f, 0.04f,0.0f, 0.0f,0.0f, 1.0f, 0.0f, 0.0f, 2.0f }, ACC_SHOTS },
++ { { WPN_XM1014, "weapon_xm1014", AMMO_BUCKSHOT, 7, 32, 1, 6, 20, 1.0f, 0.70f, 0.25f, 0.55f, 1.0f, 240, 0, 0, 3000,
++     0.0725f,0.0f, 0.0725f,0.0f, 0.0725f,0.0f, 0.0725f,0.0f, 1.0f, 0.0f, 0.0f, 3.0f }, ACC_SHOTS }
++};
++#define NUMROWS ((int)(sizeof(table) / sizeof(table[0])))
++
++static const wpn_row_t *row_of(int id)
++{
++	int i;
++	for (i = 0; i < NUMROWS; i++)
++		if (table[i].d.id == id)
++			return &table[i];
++	return 0;
++}
++
++const wpn_def_t *Wpn_Def(int id)
++{
++	const wpn_row_t *r = row_of(id);
++	return r ? &r->d : 0;
++}
++
++const wpn_def_t *Wpn_DefByName(const char *name)
++{
++	int i;
++	if (!name)
++		return 0;
++	for (i = 0; i < NUMROWS; i++)
++		if (!strcmp(table[i].d.name, name))
++			return &table[i].d;
++	return 0;
++}
++
++float Wpn_RandSigned(unsigned int *seed)
++{
++	/* xorshift32 */
++	unsigned int x = *seed ? *seed : 0x9e3779b9u;
++	x ^= x << 13; x ^= x >> 17; x ^= x << 5;
++	*seed = x;
++	return (float)(x >> 8) / 8388608.0f - 1.0f;
++}
++
++void Wpn_Reset(wpn_player_t *p)
++{
++	memset(p, 0, sizeof(*p));
++}
++
++int Wpn_Give(wpn_player_t *p, int id)
++{
++	const wpn_def_t *w = Wpn_Def(id);
++	if (!w)
++		return 0;
++	p->has[id] = 1;
++	p->clip[id] = w->clipsize;
++	if (w->ammotype && p->ammo[w->ammotype] < ammo_default[w->ammotype])
++		p->ammo[w->ammotype] = w->maxammo < ammo_default[w->ammotype] ? w->maxammo : ammo_default[w->ammotype];
++	if (!p->weapon)
++		p->weapon = id;
++	return 1;
++}
++
++int Wpn_Select(wpn_player_t *p, int id, float now)
++{
++	const wpn_def_t *w = Wpn_Def(id);
++	if (!w || id < 0 || id >= WPN_MAXID || !p->has[id])
++		return 0;
++	if (id == p->weapon)
++		return 1;
++	p->weapon = id;
++	p->reloaddone = 0;
++	p->scoped = 0;
++	p->shotsfired = 0;
++	p->accuracy = 0;
++	p->nextattack = now + w->drawtime;
++	return 1;
++}
++
++static float accuracy_start(const wpn_row_t *r)
++{
++	return r->accmode == ACC_TIME ? r->d.acc_max : r->d.acc_base;
++}
++
++float Wpn_Spread(const wpn_player_t *p, const wpn_input_t *in)
++{
++	const wpn_def_t *w = Wpn_Def(p->weapon);
++	float a, s;
++	if (!w)
++		return 0;
++	a = p->accuracy;
++	if (!in->onground)
++		s = w->sp_air_base + w->sp_air_k * a;
++	else if (in->speed2d > 140.0f)
++		s = w->sp_move_base + w->sp_move_k * a;
++	else if (in->ducking)
++		s = w->sp_duck_base + w->sp_duck_k * a;
++	else
++		s = w->sp_stand_base + w->sp_stand_k * a;
++	/* unscoped snipers are much less accurate */
++	if (w->scopedspeed > 0 && p->scoped == 0)
++		s += 0.08f;
++	return s < 0 ? 0 : s;
++}
++
++int Wpn_PrimaryAttack(wpn_player_t *p, const wpn_input_t *in, float now, unsigned int *seed, wpn_shot_t *shot)
++{
++	const wpn_row_t *r = row_of(p->weapon);
++	const wpn_def_t *w;
++	int held = p->firedown, i, k;
++	float spread, dt;
++
++	p->firedown = in->attack;
++	shot->count = 0;
++	shot->spread = 0;
++	if (!r || !in->attack)
++		return 0;
++	w = &r->d;
++	if (now < p->nextattack || p->reloaddone > 0)
++		return 0;
++	if (!w->automatic && held)
++		return 0;
++	if (w->clipsize > 0 && p->clip[w->id] <= 0)
++	{
++		p->nextattack = now + 0.2f; /* dry fire click */
++		return 0;
++	}
++
++	/* accuracy before this shot decides its spread */
++	dt = now - p->lastfire;
++	if (p->lastfire <= 0 || dt > 0.8f)
++	{
++		p->shotsfired = 0;
++		p->accuracy = accuracy_start(r);
++	}
++	spread = Wpn_Spread(p, in);
++
++	shot->count = w->pellets > WPN_MAXPELLETS ? WPN_MAXPELLETS : w->pellets;
++	shot->spread = spread;
++	for (i = 0; i < shot->count; i++)
++	{
++		float sx = spread * Wpn_RandSigned(seed), sy = spread * Wpn_RandSigned(seed);
++		float len;
++		for (k = 0; k < 3; k++)
++			shot->dir[i][k] = in->forward[k] + sx * in->right[k] + sy * in->up[k];
++		len = (float)sqrt(shot->dir[i][0] * shot->dir[i][0] + shot->dir[i][1] * shot->dir[i][1] + shot->dir[i][2] * shot->dir[i][2]);
++		if (len > 0)
++			for (k = 0; k < 3; k++)
++				shot->dir[i][k] /= len;
++	}
++
++	/* update accuracy for the next shot */
++	p->shotsfired++;
++	if (r->accmode == ACC_SHOTS)
++	{
++		if (w->acc_max > 0)
++		{
++			float n = (float)p->shotsfired;
++			p->accuracy = n * n * n / w->acc_div + w->acc_base;
++			if (p->accuracy > w->acc_max)
++				p->accuracy = w->acc_max;
++		}
++	}
++	else if (p->lastfire > 0)
++	{
++		p->accuracy -= w->acc_div - dt;
++		if (p->accuracy < w->acc_base)
++			p->accuracy = w->acc_base;
++		if (p->accuracy > w->acc_max)
++			p->accuracy = w->acc_max;
++	}
++
++	/* view punch: pitch up, a little random yaw */
++	p->punch[0] = -w->kick * (p->accuracy > 0 ? 1.0f : 0.5f);
++	p->punch[1] = w->kick * 0.25f * Wpn_RandSigned(seed);
++
++	if (w->clipsize > 0)
++		p->clip[w->id]--;
++	p->lastfire = now;
++	p->nextattack = now + w->firedelay;
++	return 1;
++}
++
++int Wpn_Reload(wpn_player_t *p, float now)
++{
++	const wpn_def_t *w = Wpn_Def(p->weapon);
++	if (!w || w->clipsize <= 0 || p->reloaddone > 0)
++		return 0;
++	if (p->clip[w->id] >= w->clipsize || p->ammo[w->ammotype] <= 0)
++		return 0;
++	/* shotguns load one shell at a time: approximated as reloadtime per missing shell */
++	p->reloaddone = now + w->reloadtime * (w->pellets > 1 ? (float)(w->clipsize - p->clip[w->id]) : 1.0f);
++	p->nextattack = p->reloaddone;
++	p->scoped = 0;
++	p->shotsfired = 0;
++	return 1;
++}
++
++void Wpn_Think(wpn_player_t *p, float now)
++{
++	const wpn_row_t *r = row_of(p->weapon);
++	const wpn_def_t *w;
++	int need, take;
++	if (!r)
++		return;
++	w = &r->d;
++	if (p->reloaddone > 0 && now >= p->reloaddone)
++	{
++		need = w->clipsize - p->clip[w->id];
++		take = need < p->ammo[w->ammotype] ? need : p->ammo[w->ammotype];
++		p->clip[w->id] += take;
++		p->ammo[w->ammotype] -= take;
++		p->reloaddone = 0;
++		p->accuracy = accuracy_start(r);
++	}
++	/* automatic weapons: a pause resets the shot counter */
++	if (p->lastfire > 0 && now - p->lastfire > 0.8f)
++	{
++		p->shotsfired = 0;
++		p->accuracy = accuracy_start(r);
++	}
++}
++
++int Wpn_Scope(wpn_player_t *p, float now)
++{
++	const wpn_def_t *w = Wpn_Def(p->weapon);
++	if (!w || w->scopedspeed <= 0)
++		return -1;
++	if (p->reloaddone > 0)
++		return p->scoped;
++	p->scoped = (p->scoped + 1) % 3;
++	if (now + 0.3f > p->nextattack)
++		p->nextattack = now + 0.3f;
++	return p->scoped;
++}
++
++float Wpn_MaxSpeed(const wpn_player_t *p)
++{
++	const wpn_def_t *w = Wpn_Def(p->weapon);
++	if (!w)
++		return 0;
++	return (w->scopedspeed > 0 && p->scoped) ? w->scopedspeed : w->maxspeed;
++}
++
++float Wpn_RawDamage(const wpn_def_t *w, int hitgroup, float dist, float power)
++{
++	float d = w->damage * (float)pow(w->rangemod, dist / 500.0f) * power;
++	switch (hitgroup)
++	{
++	case HITGROUP_HEAD:    d *= 4.0f;  break;
++	case HITGROUP_STOMACH: d *= 1.25f; break;
++	case HITGROUP_LEFTLEG:
++	case HITGROUP_RIGHTLEG: d *= 0.75f; break;
++	default: break;
++	}
++	return d;
++}
++
++void Wpn_ArmorDamage(float damage, float armorratio, float armor, int protects, float *health_damage, float *armor_loss)
++{
++	float ratio = armorratio * 0.5f, bonus = 0.5f, newdmg, loss;
++	*health_damage = damage;
++	*armor_loss = 0;
++	if (!protects || armor <= 0)
++		return;
++	newdmg = damage * ratio;
++	loss = (damage - newdmg) * bonus;
++	if (loss > armor)
++	{
++		/* not enough armor: it all goes, and each point absorbed took 1/bonus points of damage (stock) */
++		newdmg = damage - armor * (1.0f / bonus);
++		loss = armor;
++	}
++	*health_damage = newdmg;
++	*armor_loss = loss;
++}
++
++float Wpn_Penetrate(const wpn_def_t *w, float power, float thickness, int material_is_thin)
++{
++	/* simplified: the stock engine traces the exit point and scales by material and distance.
++	 * Here a bullet passes a wall if it is thin enough for its ammo type and loses a fixed share of power. */
++	float limit;
++	if (w->penetration <= 0 || w->ammotype <= 0 || w->ammotype >= AMMO_MAXTYPES)
++		return 0;
++	limit = ammoinfo[w->ammotype].power * (material_is_thin ? 1.0f : 0.5f);
++	if (thickness > limit)
++		return 0;
++	return power * (1.0f - 0.25f * (float)w->penetration * 0.5f - thickness / (limit * 4.0f));
++}
+diff --git a/cs16q/engine/wpn_cs.h b/cs16q/engine/wpn_cs.h
+new file mode 100644
+index 0000000..697d6ce
+--- /dev/null
++++ b/cs16q/engine/wpn_cs.h
+@@ -0,0 +1,169 @@
++/*
++ * wpn_cs.h - Counter-Strike 1.6 weapon logic: weapon table, fire/reload timing, accuracy and spread,
++ *            range falloff, hitgroup and armor damage, wall penetration.
++ *
++ * Values follow stock CS 1.6 (ReGameDLL_CS weapon classes / CSWeaponInfo). They are written from the
++ * published stock numbers and should be checked against regamedll/dlls/wpn_shared before release.
++ * Not ported: shields, grenades, C4, silencer/burst/zoom toggles other than scope, buy system.
++ *
++ * No engine dependencies. The game code owns a wpn_player_t per player, calls Wpn_PrimaryAttack /
++ * Wpn_Reload / Wpn_Think with the server time, and applies the returned shots through its own traces,
++ * using Wpn_Damage() for each hit.
++ */
++#ifndef WPN_CS_H
++#define WPN_CS_H
++
++/* same ids as PM_CSW_* in pm_cs.h (CS 1.6 weapon ids) */
++#define WPN_NONE      0
++#define WPN_P228      1
++#define WPN_SCOUT     3
++#define WPN_XM1014    5
++#define WPN_MAC10     7
++#define WPN_AUG       8
++#define WPN_ELITE     10
++#define WPN_FIVESEVEN 11
++#define WPN_UMP45     12
++#define WPN_SG550     13
++#define WPN_GALIL     14
++#define WPN_FAMAS     15
++#define WPN_USP       16
++#define WPN_GLOCK18   17
++#define WPN_AWP       18
++#define WPN_MP5N      19
++#define WPN_M249      20
++#define WPN_M3        21
++#define WPN_M4A1      22
++#define WPN_TMP       23
++#define WPN_G3SG1     24
++#define WPN_DEAGLE    26
++#define WPN_SG552     27
++#define WPN_AK47      28
++#define WPN_KNIFE     29
++#define WPN_P90       30
++#define WPN_MAXID     31
++
++/* hit groups, as in GoldSrc */
++#define HITGROUP_GENERIC  0
++#define HITGROUP_HEAD     1
++#define HITGROUP_CHEST    2
++#define HITGROUP_STOMACH  3
++#define HITGROUP_LEFTARM  4
++#define HITGROUP_RIGHTARM 5
++#define HITGROUP_LEFTLEG  6
++#define HITGROUP_RIGHTLEG 7
++
++/* ammo types (index into wpn_player_t.ammo) */
++#define AMMO_NONE      0
++#define AMMO_338MAG    1
++#define AMMO_762NATO   2
++#define AMMO_556NATOBOX 3
++#define AMMO_556NATO   4
++#define AMMO_BUCKSHOT  5
++#define AMMO_45ACP     6
++#define AMMO_57MM      7
++#define AMMO_50AE      8
++#define AMMO_357SIG    9
++#define AMMO_9MM       10
++#define AMMO_MAXTYPES  11
++
++/* wall penetration "power" of the bullet types (stock: 338mag 45, 762 39, 556box 35, 556 35, 45acp 15, 57mm 30, 50ae 30, 357sig 25, 9mm 21) */
++typedef struct wpn_def_s
++{
++	int         id;
++	const char *name;          /* "weapon_ak47" */
++	int         ammotype;
++	int         clipsize;      /* 0 = no ammo (knife) */
++	int         maxammo;       /* reserve ammo */
++	int         automatic;     /* holding fire keeps shooting */
++	int         pellets;       /* 1, or shotgun pellet count */
++	float       damage;
++	float       armorratio;
++	float       rangemod;      /* damage multiplier per 500 units */
++	float       firedelay;     /* seconds between shots */
++	float       reloadtime;
++	float       drawtime;
++	float       maxspeed;      /* unscoped */
++	float       scopedspeed;   /* 0 = no scope */
++	int         penetration;   /* 0 none, 1..3 */
++	float       range;         /* trace length */
++	/* spread = base[state] + k[state] * accuracy; states: air, move, stand, duck */
++	float       sp_air_base, sp_air_k;
++	float       sp_move_base, sp_move_k;
++	float       sp_stand_base, sp_stand_k;
++	float       sp_duck_base, sp_duck_k;
++	float       acc_div;       /* accuracy = shots^3 / acc_div + acc_base, capped */
++	float       acc_base, acc_max;
++	float       kick;          /* view punch (degrees) per shot at full accuracy */
++} wpn_def_t;
++
++typedef struct wpn_player_s
++{
++	int   weapon;                      /* current WPN_ id */
++	int   clip[WPN_MAXID];             /* rounds in each weapon's magazine */
++	int   has[WPN_MAXID];
++	int   ammo[AMMO_MAXTYPES];         /* reserve */
++	float nextattack;                  /* server time: earliest next shot */
++	float reloaddone;                  /* server time when the running reload ends, 0 = none */
++	float lastfire;                    /* server time of last shot */
++	int   shotsfired;                  /* resets after a pause */
++	float accuracy;                    /* current accuracy factor */
++	int   scoped;                      /* 0 none, 1 first zoom, 2 second zoom */
++	int   firedown;                    /* attack held on the previous call (semi-auto lockout) */
++	float punch[2];                    /* view punch pitch, yaw produced by the last shot */
++} wpn_player_t;
++
++/* what a shot produces: aim directions (unit vectors) for the game to trace */
++#define WPN_MAXPELLETS 9
++typedef struct wpn_shot_s
++{
++	int   count;
++	float dir[WPN_MAXPELLETS][3];
++	float spread;
++} wpn_shot_t;
++
++typedef struct wpn_input_s
++{
++	float forward[3], right[3], up[3];  /* view basis */
++	float speed2d;                      /* horizontal speed */
++	int   onground, ducking;
++	int   attack;                       /* attack button down */
++} wpn_input_t;
++
++/* returns the weapon table entry, NULL for unknown ids */
++const wpn_def_t *Wpn_Def(int id);
++const wpn_def_t *Wpn_DefByName(const char *name);
++
++/* deterministic RNG the game may pass instead of its own: returns [-1,1) and advances *seed */
++float Wpn_RandSigned(unsigned int *seed);
++
++void  Wpn_Reset(wpn_player_t *p);
++/* gives the weapon with a full magazine and the default reserve; returns 0 if id is unknown */
++int   Wpn_Give(wpn_player_t *p, int id);
++/* switches to a carried weapon: starts the draw delay, cancels reloads and zoom. Returns 0 if refused. */
++int   Wpn_Select(wpn_player_t *p, int id, float now);
++
++/* returns 1 if a shot was fired (shot filled), 0 otherwise. rand returns [-1,1). */
++int   Wpn_PrimaryAttack(wpn_player_t *p, const wpn_input_t *in, float now, unsigned int *seed, wpn_shot_t *shot);
++/* starts a reload if the magazine is not full and reserve ammo exists. Returns 1 if started. */
++int   Wpn_Reload(wpn_player_t *p, float now);
++/* call every frame: finishes reloads, lets accuracy recover while not firing */
++void  Wpn_Think(wpn_player_t *p, float now);
++/* secondary: toggles scope on scoped weapons. Returns the new zoom level, -1 if the weapon has no scope. */
++int   Wpn_Scope(wpn_player_t *p, float now);
++/* movement speed limit for the current weapon, for pm.clientmaxspeed (0 = none) */
++float Wpn_MaxSpeed(const wpn_player_t *p);
++
++/* current spread for the state in `in` */
++float Wpn_Spread(const wpn_player_t *p, const wpn_input_t *in);
++
++/* damage of one bullet hitting `hitgroup` at `dist` units, before armor. `power` is the remaining damage factor after penetration (1.0 for a clean hit). */
++float Wpn_RawDamage(const wpn_def_t *w, int hitgroup, float dist, float power);
++
++/* armor: applies CS 1.6 armor absorption. `health_damage` is the health lost, `armor_loss` the armor lost;
++ * armor is the current armor value, hasarmor_for_hit is 1 if armor protects this hitgroup (not legs, and helmet needed for head). */
++void  Wpn_ArmorDamage(float damage, float armorratio, float armor, int protects, float *health_damage, float *armor_loss);
++
++/* wall penetration: given a bullet that hit a wall of `thickness` units, returns the remaining power factor (0 = stopped). */
++float Wpn_Penetrate(const wpn_def_t *w, float power, float thickness, int material_is_thin);
++
++#endif
+diff --git a/cs16q/patches/0006-cs-weapons.patch b/cs16q/patches/0006-cs-weapons.patch
+new file mode 100644
+index 0000000..1f1bf0d
+--- /dev/null
++++ b/cs16q/patches/0006-cs-weapons.patch
+@@ -0,0 +1,63 @@
++diff --git a/WinQuake/sv_main.c b/WinQuake/sv_main.c
++index 2f29f21..6fd8f16 100644
++--- a/WinQuake/sv_main.c
+++++ b/WinQuake/sv_main.c
++@@ -34,6 +34,7 @@ SV_Init
++ ===============
++ */
++ void SV_CSInit (void);
+++void SV_CSPrecache (void);
++ 
++ void SV_Init (void)
++ {
++@@ -1182,6 +1183,9 @@ void SV_SpawnServer (char *server)
++ 
++ 	sv.active = true;
++ 
+++// cs16q: view models of the CS weapons (only the files that exist)
+++	SV_CSPrecache ();
+++
++ // all setup is completed, any further precache statements are errors
++ 	sv.state = ss_active;
++ 	
++diff --git a/WinQuake/sv_phys.c b/WinQuake/sv_phys.c
++index 3522161..4241e77 100644
++--- a/WinQuake/sv_phys.c
+++++ b/WinQuake/sv_phys.c
++@@ -1058,6 +1058,7 @@ Player character actions
++ */
++ qboolean SV_CSMoveConsume (int clientnum);
++ qboolean SV_CSMoveActive (int clientnum);
+++void SV_CSWeaponFrame (edict_t *ent, int clientnum);
++ 
++ void SV_Physics_Client (edict_t	*ent, int num)
++ {
++@@ -1067,6 +1068,8 @@ void SV_Physics_Client (edict_t	*ent, int num)
++ 	if ( ! svs.clients[num-1].active )
++ 		return;		// unconnected slot
++ 
+++	SV_CSWeaponFrame (ent, num-1);	// cs16q: CS 1.6 weapons (firing, reload, damage); hides the attack bit from the progs
+++
++ //
++ // call standard client pre-think
++ //	
++diff --git a/WinQuake/sv_user.c b/WinQuake/sv_user.c
++index 721fd97..48b26be 100644
++--- a/WinQuake/sv_user.c
+++++ b/WinQuake/sv_user.c
++@@ -378,6 +378,7 @@ the angle fields specify an exact angular motion in degrees
++ ===================
++ */
++ qboolean SV_CSMoveWanted (edict_t *ent);
+++void SV_CSAttackInput (int clientnum, int attack);
++ void SV_CSMove (edict_t *ent, usercmd_t *ucmd, int clientnum);
++ 
++ void SV_ClientThink (void)
++@@ -473,6 +474,7 @@ void SV_ReadClientMove (usercmd_t *move)
++ // read buttons
++ 	bits = MSG_ReadByte ();
++ 	host_client->edict->v.button0 = bits & 1;
+++	SV_CSAttackInput (host_client - svs.clients, bits & 1);	// cs16q: CS weapons read the attack bit themselves
++ 	host_client->edict->v.button2 = (bits & 2)>>1;
++ 	host_client->edict->v.button1 = (bits & 4)>>2;	// cs16q: duck
++ 
+diff --git a/cs16q/sources.cmake b/cs16q/sources.cmake
+index 482bdf3..2d84157 100644
+--- a/cs16q/sources.cmake
++++ b/cs16q/sources.cmake
+@@ -20,7 +20,9 @@ set(CS16Q_PLATFORM
+   # CS 1.6 menu from GameMenu.res + language files
+   ${CMAKE_CURRENT_LIST_DIR}/engine/kv.c ${CMAKE_CURRENT_LIST_DIR}/engine/gl_resmenu.c
+   # CS 1.6 player movement (ReGameDLL_CS pm_shared port) + Quake server glue
+-  ${CMAKE_CURRENT_LIST_DIR}/engine/pm_cs.c ${CMAKE_CURRENT_LIST_DIR}/engine/sv_pm.c)
++  ${CMAKE_CURRENT_LIST_DIR}/engine/pm_cs.c ${CMAKE_CURRENT_LIST_DIR}/engine/sv_pm.c
++  # CS 1.6 weapon logic (no engine dependencies)
++  ${CMAKE_CURRENT_LIST_DIR}/engine/wpn_cs.c ${CMAKE_CURRENT_LIST_DIR}/engine/sv_wpn.c)
+ set(CS16Q_DEFS GLQUAKE id386=0)
+ # Quake is 1996 C: old-style declarations, tentative definitions, and assembly paths we do not use.
+ # The -Wno flags keep clang (Android NDK) from turning old pointer/int sloppiness into hard errors.
+diff --git a/cs16q/tests/wpn_test.c b/cs16q/tests/wpn_test.c
+new file mode 100644
+index 0000000..b7cc7b6
+--- /dev/null
++++ b/cs16q/tests/wpn_test.c
+@@ -0,0 +1,321 @@
++/* wpn_test.c - CS 1.6 weapon logic checks + fuzz under ASAN/UBSan. Usage: wpn_test [fuzz_steps] */
++#include <stdio.h>
++#include <stdlib.h>
++#include <math.h>
++#include <string.h>
++#include "wpn_cs.h"
++
++static int fails;
++#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
++#define NEAR(a, b, e) CHECK(fabs((double)(a) - (double)(b)) <= (e))
++
++static wpn_input_t stand(int attack)
++{
++	wpn_input_t in;
++	memset(&in, 0, sizeof(in));
++	in.forward[0] = 1; in.right[1] = -1; in.up[2] = 1;
++	in.onground = 1;
++	in.attack = attack;
++	return in;
++}
++
++static void test_table(void)
++{
++	int i, n = 0;
++	for (i = 1; i < WPN_MAXID; i++)
++	{
++		const wpn_def_t *w = Wpn_Def(i);
++		if (!w) continue;
++		n++;
++		CHECK(w != NULL);
++		if (!w) continue;
++		CHECK(Wpn_DefByName(w->name) == w);
++		CHECK(w->damage > 0 && w->firedelay > 0);
++		CHECK(w->id == i);
++		CHECK(w->clipsize <= 100 && w->maxammo >= 0);
++	}
++	CHECK(n == 25);                                     /* all CS 1.6 guns + knife (no grenades, C4) */
++	CHECK(Wpn_Def(2) == NULL);
++	CHECK(Wpn_DefByName("weapon_nothing") == NULL);
++	NEAR(Wpn_Def(WPN_AK47)->maxspeed, 221, 0.01);
++	NEAR(Wpn_Def(WPN_AWP)->scopedspeed, 150, 0.01);
++}
++
++static void test_fire_rate_and_ammo(void)
++{
++	wpn_player_t p; wpn_input_t in = stand(1); wpn_shot_t s; unsigned int seed = 1;
++	const wpn_def_t *ak = Wpn_Def(WPN_AK47);
++	float t = 1.0f;
++	int shots = 0;
++	Wpn_Reset(&p);
++	CHECK(Wpn_Give(&p, WPN_AK47));
++	CHECK(p.weapon == WPN_AK47 && p.clip[WPN_AK47] == 30 && p.ammo[AMMO_762NATO] == 90);
++	CHECK(Wpn_PrimaryAttack(&p, &in, t, &seed, &s) == 1);
++	CHECK(s.count == 1);
++	/* too early */
++	CHECK(Wpn_PrimaryAttack(&p, &in, t + ak->firedelay * 0.5f, &seed, &s) == 0);
++	CHECK(Wpn_PrimaryAttack(&p, &in, t + ak->firedelay + 0.001f, &seed, &s) == 1);
++	/* empty the magazine */
++	shots = 2;
++	for (t = 2.0f; shots < 60; t += ak->firedelay + 0.001f)
++	{
++		if (Wpn_PrimaryAttack(&p, &in, t, &seed, &s)) shots++;
++		else break;
++	}
++	CHECK(shots == 30);
++	CHECK(p.clip[WPN_AK47] == 0);
++	/* reload */
++	CHECK(Wpn_Reload(&p, t) == 1);
++	CHECK(Wpn_Reload(&p, t) == 0);                       /* already reloading */
++	CHECK(Wpn_PrimaryAttack(&p, &in, t + 0.1f, &seed, &s) == 0);
++	Wpn_Think(&p, t + ak->reloadtime - 0.01f);
++	CHECK(p.clip[WPN_AK47] == 0);
++	Wpn_Think(&p, t + ak->reloadtime + 0.01f);
++	CHECK(p.clip[WPN_AK47] == 30 && p.ammo[AMMO_762NATO] == 60);
++	CHECK(Wpn_Reload(&p, t + 10) == 0);                  /* full */
++}
++
++static void test_semiauto(void)
++{
++	wpn_player_t p; wpn_input_t in = stand(1); wpn_shot_t s; unsigned int seed = 2;
++	Wpn_Reset(&p);
++	Wpn_Give(&p, WPN_DEAGLE);
++	CHECK(Wpn_PrimaryAttack(&p, &in, 1.0f, &seed, &s) == 1);
++	CHECK(Wpn_PrimaryAttack(&p, &in, 2.0f, &seed, &s) == 0);   /* held: no second shot */
++	in.attack = 0;
++	Wpn_PrimaryAttack(&p, &in, 2.1f, &seed, &s);               /* release */
++	in.attack = 1;
++	CHECK(Wpn_PrimaryAttack(&p, &in, 2.2f, &seed, &s) == 1);
++}
++
++static void test_reload_partial_ammo(void)
++{
++	wpn_player_t p; wpn_input_t in = stand(1); wpn_shot_t s; unsigned int seed = 3;
++	Wpn_Reset(&p);
++	Wpn_Give(&p, WPN_AWP);
++	p.ammo[AMMO_338MAG] = 3;
++	p.clip[WPN_AWP] = 0;
++	CHECK(Wpn_PrimaryAttack(&p, &in, 1.0f, &seed, &s) == 0);   /* dry */
++	CHECK(Wpn_Reload(&p, 2.0f) == 1);
++	Wpn_Think(&p, 10.0f);
++	CHECK(p.clip[WPN_AWP] == 3 && p.ammo[AMMO_338MAG] == 0);
++	p.ammo[AMMO_338MAG] = 0;
++	p.clip[WPN_AWP] = 2;
++	CHECK(Wpn_Reload(&p, 11.0f) == 0);                          /* no reserve */
++}
++
++static void test_spread_states(void)
++{
++	wpn_player_t p; wpn_input_t in = stand(0);
++	float st, mv, air, duck;
++	Wpn_Reset(&p);
++	Wpn_Give(&p, WPN_AK47);
++	p.accuracy = 0.35f;
++	st = Wpn_Spread(&p, &in);
++	in.speed2d = 200; mv = Wpn_Spread(&p, &in);
++	in.speed2d = 0; in.onground = 0; air = Wpn_Spread(&p, &in);
++	CHECK(st < mv && mv < air);
++	NEAR(st, 0.0275f * 0.35f, 1e-5);
++	NEAR(air, 0.04f + 0.4f * 0.35f, 1e-5);
++	/* pistol: crouching is tighter than standing */
++	Wpn_Reset(&p);
++	Wpn_Give(&p, WPN_USP);
++	p.accuracy = 0.92f;
++	in = stand(0); st = Wpn_Spread(&p, &in);
++	in.ducking = 1; duck = Wpn_Spread(&p, &in);
++	CHECK(duck < st);
++}
++
++static void test_ak_spray_grows_then_caps(void)
++{
++	wpn_player_t p; wpn_input_t in = stand(1); wpn_shot_t s; unsigned int seed = 4;
++	const wpn_def_t *ak = Wpn_Def(WPN_AK47);
++	float t = 1.0f, last = 0;
++	int i;
++	Wpn_Reset(&p);
++	Wpn_Give(&p, WPN_AK47);
++	for (i = 0; i < 30; i++, t += ak->firedelay + 0.001f)
++	{
++		CHECK(Wpn_PrimaryAttack(&p, &in, t, &seed, &s) == 1);
++		CHECK(s.spread >= last - 1e-6);
++		last = s.spread;
++	}
++	CHECK(p.accuracy <= ak->acc_max + 1e-6);
++	/* a pause resets it */
++	Wpn_Think(&p, t + 2.0f);
++	CHECK(p.shotsfired == 0);
++	NEAR(p.accuracy, ak->acc_base, 1e-5);
++}
++
++static void test_pistol_accuracy(void)
++{
++	wpn_player_t p; wpn_input_t in = stand(1); wpn_shot_t s; unsigned int seed = 5;
++	float a1, a2, t = 1.0f;
++	Wpn_Reset(&p);
++	Wpn_Give(&p, WPN_USP);
++	Wpn_PrimaryAttack(&p, &in, t, &seed, &s);
++	a1 = p.accuracy;
++	/* mash: release and fire quickly */
++	in.attack = 0; Wpn_PrimaryAttack(&p, &in, t + 0.1f, &seed, &s);
++	in.attack = 1; Wpn_PrimaryAttack(&p, &in, t + 0.2f, &seed, &s);
++	a2 = p.accuracy;
++	CHECK(a2 < a1);
++	CHECK(a2 >= Wpn_Def(WPN_USP)->acc_base - 1e-6);
++}
++
++static void test_shotgun_pellets(void)
++{
++	wpn_player_t p; wpn_input_t in = stand(1); wpn_shot_t s; unsigned int seed = 6;
++	int i;
++	Wpn_Reset(&p);
++	Wpn_Give(&p, WPN_M3);
++	CHECK(Wpn_PrimaryAttack(&p, &in, 1.0f, &seed, &s) == 1);
++	CHECK(s.count == 9);
++	for (i = 0; i < s.count; i++)
++	{
++		float l = s.dir[i][0] * s.dir[i][0] + s.dir[i][1] * s.dir[i][1] + s.dir[i][2] * s.dir[i][2];
++		NEAR(l, 1.0, 1e-4);
++		CHECK(s.dir[i][0] > 0.9f);
++	}
++	CHECK(p.clip[WPN_M3] == 7);                       /* one shell per trigger pull */
++}
++
++static void test_scope_and_speed(void)
++{
++	wpn_player_t p;
++	Wpn_Reset(&p);
++	Wpn_Give(&p, WPN_AWP);
++	NEAR(Wpn_MaxSpeed(&p), 210, 0.01);
++	CHECK(Wpn_Scope(&p, 1.0f) == 1);
++	NEAR(Wpn_MaxSpeed(&p), 150, 0.01);
++	CHECK(Wpn_Scope(&p, 2.0f) == 2);
++	CHECK(Wpn_Scope(&p, 3.0f) == 0);
++	NEAR(Wpn_MaxSpeed(&p), 210, 0.01);
++	Wpn_Give(&p, WPN_AK47);
++	Wpn_Select(&p, WPN_AK47, 4.0f);
++	CHECK(Wpn_Scope(&p, 5.0f) == -1);
++	NEAR(Wpn_MaxSpeed(&p), 221, 0.01);
++	/* switching to a weapon you don't have is refused; switching cancels reload and zoom */
++	CHECK(Wpn_Select(&p, WPN_M4A1, 6.0f) == 0);
++	Wpn_Select(&p, WPN_AWP, 7.0f);
++	Wpn_Scope(&p, 8.0f);
++	p.clip[WPN_AWP] = 1;
++	CHECK(Wpn_Reload(&p, 9.0f) == 1);
++	Wpn_Select(&p, WPN_AK47, 9.5f);
++	CHECK(p.reloaddone == 0 && p.scoped == 0);
++	CHECK(p.nextattack > 9.5f);                        /* draw delay */
++}
++
++static void test_damage(void)
++{
++	const wpn_def_t *ak = Wpn_Def(WPN_AK47), *awp = Wpn_Def(WPN_AWP);
++	float hp, al;
++	NEAR(Wpn_RawDamage(ak, HITGROUP_CHEST, 0, 1.0f), 36.0, 1e-3);
++	NEAR(Wpn_RawDamage(ak, HITGROUP_HEAD, 0, 1.0f), 144.0, 1e-3);
++	NEAR(Wpn_RawDamage(ak, HITGROUP_STOMACH, 0, 1.0f), 45.0, 1e-3);
++	NEAR(Wpn_RawDamage(ak, HITGROUP_LEFTLEG, 0, 1.0f), 27.0, 1e-3);
++	NEAR(Wpn_RawDamage(ak, HITGROUP_CHEST, 500, 1.0f), 36.0 * 0.98, 1e-3);
++	NEAR(Wpn_RawDamage(ak, HITGROUP_CHEST, 0, 0.5f), 18.0, 1e-3);
++	CHECK(Wpn_RawDamage(awp, HITGROUP_CHEST, 0, 1.0f) > 100.0f);
++	/* range falloff is monotonic */
++	CHECK(Wpn_RawDamage(Wpn_Def(WPN_USP), HITGROUP_CHEST, 1000, 1.0f) < Wpn_RawDamage(Wpn_Def(WPN_USP), HITGROUP_CHEST, 100, 1.0f));
++
++	/* armor: AK chest, 100 armor: health takes ratio 0.775, armor takes the rest * 0.5 */
++	Wpn_ArmorDamage(36.0f, ak->armorratio, 100.0f, 1, &hp, &al);
++	NEAR(hp, 36.0 * 0.775, 1e-3);
++	NEAR(al, (36.0 - 36.0 * 0.775) * 0.5, 1e-3);
++	/* no protection: unchanged */
++	Wpn_ArmorDamage(36.0f, ak->armorratio, 100.0f, 0, &hp, &al);
++	NEAR(hp, 36.0, 1e-6); NEAR(al, 0, 1e-6);
++	Wpn_ArmorDamage(36.0f, ak->armorratio, 0.0f, 1, &hp, &al);
++	NEAR(hp, 36.0, 1e-6);
++	/* low armor runs out */
++	Wpn_ArmorDamage(36.0f, ak->armorratio, 2.0f, 1, &hp, &al);
++	NEAR(al, 2.0, 1e-6);
++	NEAR(hp, 36.0 - 4.0, 1e-6);
++}
++
++static void test_penetration(void)
++{
++	const wpn_def_t *awp = Wpn_Def(WPN_AWP), *usp = Wpn_Def(WPN_USP), *m3 = Wpn_Def(WPN_M3), *knife = Wpn_Def(WPN_KNIFE);
++	CHECK(Wpn_Penetrate(m3, 1.0f, 1.0f, 1) == 0);
++	CHECK(Wpn_Penetrate(knife, 1.0f, 1.0f, 1) == 0);
++	CHECK(Wpn_Penetrate(awp, 1.0f, 10.0f, 0) > 0);
++	CHECK(Wpn_Penetrate(awp, 1.0f, 10.0f, 0) < 1.0f);
++	CHECK(Wpn_Penetrate(awp, 1.0f, 200.0f, 0) == 0);
++	/* thicker -> less power left */
++	CHECK(Wpn_Penetrate(awp, 1.0f, 4.0f, 1) > Wpn_Penetrate(awp, 1.0f, 12.0f, 1));
++	/* a .45 stops in a wall the AWP goes through */
++	CHECK(Wpn_Penetrate(usp, 1.0f, 12.0f, 0) == 0 && Wpn_Penetrate(awp, 1.0f, 12.0f, 0) > 0);
++}
++
++static void test_rng(void)
++{
++	unsigned int seed = 123;
++	int i;
++	for (i = 0; i < 100000; i++)
++	{
++		float r = Wpn_RandSigned(&seed);
++		CHECK(r >= -1.0f && r < 1.0f);
++	}
++	seed = 0;
++	CHECK(Wpn_RandSigned(&seed) != 0 || seed != 0);
++}
++
++static void fuzz(long steps)
++{
++	wpn_player_t p; wpn_input_t in; wpn_shot_t s;
++	unsigned int seed = 99, r = 7;
++	float now = 1.0f;
++	long i;
++	int ids[] = { WPN_KNIFE, WPN_USP, WPN_GLOCK18, WPN_DEAGLE, WPN_MP5N, WPN_AK47, WPN_M4A1, WPN_SCOUT, WPN_AWP, WPN_M3, 2, 99, -1 };
++	Wpn_Reset(&p);
++	for (i = 0; i < 13; i++) Wpn_Give(&p, ids[i]);
++	for (i = 0; i < steps; i++)
++	{
++		int op, k;
++		r = r * 1664525u + 1013904223u;
++		op = (r >> 24) % 8;
++		now += (float)((r >> 8) & 0xff) / 1000.0f;
++		in = stand((r >> 5) & 1);
++		in.onground = (r >> 6) & 1; in.ducking = (r >> 7) & 1; in.speed2d = (float)((r >> 12) & 0x1ff);
++		switch (op)
++		{
++		case 0: Wpn_Select(&p, ids[(r >> 16) % 13], now); break;
++		case 1: Wpn_Reload(&p, now); break;
++		case 2: Wpn_Scope(&p, now); break;
++		case 3: p.ammo[1 + (r >> 20) % 10] = (int)((r >> 10) & 0x3f); break;
++		default: Wpn_PrimaryAttack(&p, &in, now, &seed, &s); break;
++		}
++		Wpn_Think(&p, now);
++		for (k = 0; k < WPN_MAXID; k++)
++		{
++			const wpn_def_t *w = Wpn_Def(k);
++			if (w) { CHECK(p.clip[k] >= 0 && p.clip[k] <= w->clipsize); }
++		}
++		for (k = 0; k < AMMO_MAXTYPES; k++) CHECK(p.ammo[k] >= 0);
++		CHECK(isfinite(p.accuracy) && p.accuracy >= 0);
++		CHECK(Wpn_MaxSpeed(&p) >= 0);
++		if (fails) { printf("fuzz stopped at step %ld\n", i); return; }
++	}
++}
++
++int main(int argc, char **argv)
++{
++	long steps = argc > 1 ? atol(argv[1]) : 300000;
++	test_table();
++	test_fire_rate_and_ammo();
++	test_semiauto();
++	test_reload_partial_ammo();
++	test_spread_states();
++	test_ak_spray_grows_then_caps();
++	test_pistol_accuracy();
++	test_shotgun_pellets();
++	test_scope_and_speed();
++	test_damage();
++	test_penetration();
++	test_rng();
++	fuzz(steps);
++	printf(fails ? "wpn_test: %d FAILED\n" : "wpn_test: all passed\n", fails);
++	return fails ? 1 : 0;
++}

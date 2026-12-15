@@ -1,0 +1,63 @@
+diff --git a/WinQuake/sv_main.c b/WinQuake/sv_main.c
+index 2f29f21..6fd8f16 100644
+--- a/WinQuake/sv_main.c
++++ b/WinQuake/sv_main.c
+@@ -34,6 +34,7 @@ SV_Init
+ ===============
+ */
+ void SV_CSInit (void);
++void SV_CSPrecache (void);
+ 
+ void SV_Init (void)
+ {
+@@ -1182,6 +1183,9 @@ void SV_SpawnServer (char *server)
+ 
+ 	sv.active = true;
+ 
++// cs16q: view models of the CS weapons (only the files that exist)
++	SV_CSPrecache ();
++
+ // all setup is completed, any further precache statements are errors
+ 	sv.state = ss_active;
+ 	
+diff --git a/WinQuake/sv_phys.c b/WinQuake/sv_phys.c
+index 3522161..4241e77 100644
+--- a/WinQuake/sv_phys.c
++++ b/WinQuake/sv_phys.c
+@@ -1058,6 +1058,7 @@ Player character actions
+ */
+ qboolean SV_CSMoveConsume (int clientnum);
+ qboolean SV_CSMoveActive (int clientnum);
++void SV_CSWeaponFrame (edict_t *ent, int clientnum);
+ 
+ void SV_Physics_Client (edict_t	*ent, int num)
+ {
+@@ -1067,6 +1068,8 @@ void SV_Physics_Client (edict_t	*ent, int num)
+ 	if ( ! svs.clients[num-1].active )
+ 		return;		// unconnected slot
+ 
++	SV_CSWeaponFrame (ent, num-1);	// cs16q: CS 1.6 weapons (firing, reload, damage); hides the attack bit from the progs
++
+ //
+ // call standard client pre-think
+ //	
+diff --git a/WinQuake/sv_user.c b/WinQuake/sv_user.c
+index 721fd97..48b26be 100644
+--- a/WinQuake/sv_user.c
++++ b/WinQuake/sv_user.c
+@@ -378,6 +378,7 @@ the angle fields specify an exact angular motion in degrees
+ ===================
+ */
+ qboolean SV_CSMoveWanted (edict_t *ent);
++void SV_CSAttackInput (int clientnum, int attack);
+ void SV_CSMove (edict_t *ent, usercmd_t *ucmd, int clientnum);
+ 
+ void SV_ClientThink (void)
+@@ -473,6 +474,7 @@ void SV_ReadClientMove (usercmd_t *move)
+ // read buttons
+ 	bits = MSG_ReadByte ();
+ 	host_client->edict->v.button0 = bits & 1;
++	SV_CSAttackInput (host_client - svs.clients, bits & 1);	// cs16q: CS weapons read the attack bit themselves
+ 	host_client->edict->v.button2 = (bits & 2)>>1;
+ 	host_client->edict->v.button1 = (bits & 4)>>2;	// cs16q: duck
+ 
