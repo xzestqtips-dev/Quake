@@ -1,0 +1,424 @@
+diff --git a/cs16q/README.md b/cs16q/README.md
+index db37dd4..f1297a9 100644
+--- a/cs16q/README.md
++++ b/cs16q/README.md
+@@ -182,7 +182,12 @@ hides `.button0` from the progs so QuakeC never fires its own weapons; `SV_ReadC
+   0 = `.weaponframe` is a sequence number again). Draw plays when a weapon is taken out (a new model on the view entity), fire on each shot, reload when a reload starts.
+   Early or illegal triggers follow the table in "Animation state machine" (no firing mid-reload, a short early shot is remembered). Holster is not sent: the model switches at once.
+ - Numbers are stock CS 1.6 as best remembered for the first ten weapons; the other 15 (and every spread coefficient) are approximations. Check them against ReGameDLL before trusting them.
+-- Not done: firing sounds (the model's own 5004 events do play if the sound files exist), the scope overlay / FOV, muzzle flash, bullet decals, shields,
++- Weapon sounds (`sv_wpn.c`, cvar `cs_wpnsound 1`, 0 = off): `SV_CSPrecache` precaches `sound/weapons/<file>.wav` for each file that exists (`sounds/weapons/` is tried
++  too, loose files only, by naming the sound `../sounds/weapons/<file>.wav`). A shot plays the weapon's fire sound (`ak47-1.wav`, `ak47-2.wav` alternate, names in `firesounds[]`,
++  from memory) on CHAN_WEAPON. Reload plays `<weapon>_clipout.wav` / `<weapon>_clipin.wav` a third and two thirds into the reload, draw plays `<weapon>_deploy.wav`
++  (`knife_deploy1.wav`), both on CHAN_ITEM, and only for a weapon whose view model has no 5004 event in a sequence labelled reload / draw, since `gl_studio.c` plays those
++  events itself. Dry fire, silenced / burst sounds, shell-by-shell shotgun reload sounds and the footsteps are not done. Not run: no sound files were available to test with.
++- Not done: the scope overlay / FOV, muzzle flash, bullet decals, shields,
+   grenades, C4, silencer / burst / glock mode switches, buy system, real shell-by-shell shotgun reload (approximated as reload time per missing shell), real material-based
+   penetration, drop / pick up of weapons. The glue is syntax-checked against the real WinQuake headers but has not been run with a real `progs.dat`:
+   stock QuakeC may overwrite `.currentammo` / `.weaponmodel` after the hook.
+diff --git a/cs16q/engine/sv_wpn.c b/cs16q/engine/sv_wpn.c
+index 08f619a..84826a4 100644
+--- a/cs16q/engine/sv_wpn.c
++++ b/cs16q/engine/sv_wpn.c
+@@ -2,7 +2,7 @@
+  * sv_wpn.c - glue between Quake's server and the CS 1.6 weapon logic in wpn_cs.c.
+  *
+  * SV_CSWeaponInit()        registers cvar + commands (called from SV_CSInit)
+- * SV_CSPrecache()          precaches models/v_<weapon>.mdl for every weapon whose file exists (before the server goes active)
++ * SV_CSPrecache()          precaches models/v_<weapon>.mdl and the weapon sounds for every file that exists (before the server goes active)
+  * SV_CSAttackInput()       the client's attack bit, kept here so QuakeC never sees button0 (it would fire its own weapons)
+  * SV_CSWeaponFrame()       per player, per server frame: think, fire, trace, damage
+  * SV_CSWeaponMaxSpeed()    speed limit of the weapon in hand, -1 if CS weapons are not driving this player
+@@ -12,6 +12,10 @@
+  * changes on every event, so repeating a trigger still changes the byte.  The client (gl_studio.c) feeds it to the
+  * animation state machine; see studio_wpnproto.
+  *
++ * Sounds: sound/weapons/<file>.wav (or sounds/weapons/<file>.wav, see SV_CSFindSound).  Fire sounds are played here on every shot.
++ * Reload (clip out / clip in) and draw sounds are played here only when the view model has no 5004 sound event in its
++ * reload / draw sequences, because gl_studio.c already plays those; otherwise they would sound twice.  Cvar cs_wpnsound 0 = silent.
++ *
+  * Damage goes through the progs' T_Damage so kills, scores and pain sounds still work; CS armor is applied here
+  * and Quake's own armor is switched off around the call.
+  *
+@@ -21,8 +25,10 @@
+ #include "quakedef.h"
+ #include "pm_cs.h"
+ #include "wpn_cs.h"
++#include "studio.h"
+ 
+ cvar_t	cs_wpn = {"cs_wpn", "1"};
++cvar_t	cs_wpnsound = {"cs_wpnsound", "1"};
+ 
+ dfunction_t *ED_FindFunction (char *name);
+ 
+@@ -37,6 +43,10 @@ typedef struct
+ 	int				reloading;		// a reload was running at the end of the last frame
+ 	int				animctr;		// view model trigger counter (6 bits)
+ 	int				animframe;		// what goes out as .weaponframe: counter << 2 | trigger
++	int				sndalt;			// alternates between the fire sounds of a weapon
++	int				npend;			// timed sounds not yet played (clip out / clip in)
++	float			pendtime[2];
++	char			*pendname[2];
+ 	unsigned int	seed;
+ 	wpn_player_t	p;
+ } wslot_t;
+@@ -44,6 +54,48 @@ typedef struct
+ static wslot_t	slots[MAX_SCOREBOARD];
+ static char		*viewmodel[WPN_MAXID];	// precached names, NULL = none
+ 
++// precached sound names per weapon, NULL = no such file.  Names are as the client sees them ("weapons/ak47-1.wav").
++static char		*snd_fire[WPN_MAXID][2];
++static char		*snd_clipout[WPN_MAXID];
++static char		*snd_clipin[WPN_MAXID];
++static char		*snd_draw[WPN_MAXID];
++
++// fire sound files (without "weapons/" and ".wav") of the stock CS 1.6 weapons, written from memory; a missing file is skipped
++typedef struct
++{
++	int			id;
++	const char	*fire[2];
++} wsnd_t;
++
++static const wsnd_t	firesounds[] =
++{
++	{WPN_P228,		{"p228-1",			NULL}},
++	{WPN_SCOUT,		{"scout_fire-1",	NULL}},
++	{WPN_XM1014,	{"xm1014-1",		NULL}},
++	{WPN_MAC10,		{"mac10-1",			NULL}},
++	{WPN_AUG,		{"aug-1",			NULL}},
++	{WPN_ELITE,		{"elite_fire",		NULL}},
++	{WPN_FIVESEVEN,	{"fiveseven-1",		NULL}},
++	{WPN_UMP45,		{"ump45-1",			NULL}},
++	{WPN_SG550,		{"sg550-1",			NULL}},
++	{WPN_GALIL,		{"galil-1",			NULL}},
++	{WPN_FAMAS,		{"famas-1",			NULL}},
++	{WPN_USP,		{"usp_unsil-1",		NULL}},
++	{WPN_GLOCK18,	{"glock18-2",		NULL}},
++	{WPN_AWP,		{"awp1",				NULL}},
++	{WPN_MP5N,		{"mp5-1",			"mp5-2"}},
++	{WPN_M249,		{"m249-1",			"m249-2"}},
++	{WPN_M3,		{"m3-1",				NULL}},
++	{WPN_M4A1,		{"m4a1_unsil-1",	"m4a1_unsil-2"}},
++	{WPN_TMP,		{"tmp-1",			NULL}},
++	{WPN_G3SG1,		{"g3sg1-1",			NULL}},
++	{WPN_DEAGLE,	{"deagle-1",		"deagle-2"}},
++	{WPN_SG552,		{"sg552-1",		"sg552-2"}},
++	{WPN_AK47,		{"ak47-1",			"ak47-2"}},
++	{WPN_KNIFE,		{"knife_slash1",	"knife_slash2"}},
++	{WPN_P90,		{"p90-1",			NULL}}
++};
++
+ static const char *SV_CSViewModelFile (const wpn_def_t *w)
+ {
+ 	// the model files drop the "navy" of the MP5 and are otherwise the class name without "weapon_"
+@@ -52,6 +104,133 @@ static const char *SV_CSViewModelFile (const wpn_def_t *w)
+ 	return w->name + 7;
+ }
+ 
++/*
++==================
++SV_CSFindSound: "weapons/ak47-1.wav" -> the name to precache, or NULL if the file does not exist.
++Quake's own folder is sound/ (the client loads "sound/<name>").  A sounds/ folder is accepted too, loose files only,
++by naming the sound "../sounds/<name>", which the client turns into sound/../sounds/<name>.
++==================
++*/
++static char *SV_CSFindSound (const char *file, char *out, int outsize)
++{
++	char	path[MAX_QPATH + 16];
++	FILE	*f;
++
++	if (strlen (file) + 8 >= (size_t)outsize || strlen (file) + 16 >= sizeof(path))
++		return NULL;
++	sprintf (path, "sound/%s", file);
++	COM_FOpenFile (path, &f);
++	if (f)
++	{
++		fclose (f);
++		strcpy (out, file);
++		return out;
++	}
++	sprintf (path, "sound/../sounds/%s", file);
++	COM_FOpenFile (path, &f);
++	if (f)
++	{
++		fclose (f);
++		sprintf (out, "../sounds/%s", file);
++		return out;
++	}
++	return NULL;
++}
++
++// adds an existing sound file to the precache table; returns the stored name, NULL if missing or the table is full
++static char *SV_CSPrecacheSound (const char *file)
++{
++	char	name[MAX_QPATH];
++	char	*copy;
++	int		n;
++
++	if (!SV_CSFindSound (file, name, sizeof(name)))
++		return NULL;
++	for (n = 1; n < MAX_SOUNDS && sv.sound_precache[n]; n++)
++		if (!strcmp (sv.sound_precache[n], name))
++			return sv.sound_precache[n];
++	if (n >= MAX_SOUNDS)
++		return NULL;
++	copy = Hunk_AllocName (strlen (name) + 1, "wpnsnd");
++	strcpy (copy, name);
++	sv.sound_precache[n] = copy;
++	return copy;
++}
++
++// 1 if the view model has a 5004 sound event in a sequence whose label contains `what` ("reload", "draw")
++static int SV_CSModelHasSound (model_t *m, const char *what)
++{
++	const studio_t			*s;
++	const mstudioseqdesc_t	*q;
++	const mstudioevent_t	*ev;
++	char						label[33];
++	int							i, k, c;
++
++	if (!m || m->type != mod_studio || !m->studio)
++		return 0;
++	s = m->studio;
++	for (i = 0; i < STUDIO_HDR(s)->numseq; i++)
++	{
++		q = Studio_Seq (s, i);
++		memcpy (label, q->label, 32);
++		label[32] = 0;
++		for (k = 0; label[k]; k++)
++		{
++			c = (unsigned char)label[k];
++			if (c >= 'A' && c <= 'Z')
++				label[k] = (char)(c + 32);
++		}
++		if (!strstr (label, what) || q->numevents <= 0)
++			continue;
++		ev = (const mstudioevent_t *)(s->data + q->eventindex);
++		for (k = 0; k < q->numevents; k++)
++			if (ev[k].event == 5004)
++				return 1;
++	}
++	return 0;
++}
++
++static void SV_CSPrecacheSounds (int id, const wpn_def_t *w, int slot)
++{
++	char		file[MAX_QPATH];
++	const char	*base = SV_CSViewModelFile (w);
++	model_t		*m = slot >= 0 ? sv.models[slot] : NULL;
++	int			i, k, n = 0;
++
++	if (!cs_wpnsound.value)
++		return;
++	for (i = 0; i < (int)(sizeof(firesounds) / sizeof(firesounds[0])); i++)
++		if (firesounds[i].id == id)
++		{
++			for (k = 0; k < 2; k++)
++			{
++				if (!firesounds[i].fire[k])
++					continue;
++				sprintf (file, "weapons/%s.wav", firesounds[i].fire[k]);
++				snd_fire[id][n] = SV_CSPrecacheSound (file);
++				if (snd_fire[id][n])
++					n++;		// only files that exist are kept, packed to the front
++			}
++			break;
++		}
++	// the model's own events win: fall back to server side sounds only where the model has none
++	if (!SV_CSModelHasSound (m, "reload"))
++	{
++		sprintf (file, "weapons/%s_clipout.wav", base);
++		snd_clipout[id] = SV_CSPrecacheSound (file);
++		sprintf (file, "weapons/%s_clipin.wav", base);
++		snd_clipin[id] = SV_CSPrecacheSound (file);
++	}
++	if (!SV_CSModelHasSound (m, "draw"))
++	{
++		if (id == WPN_KNIFE)
++			strcpy (file, "weapons/knife_deploy1.wav");
++		else
++			sprintf (file, "weapons/%s_deploy.wav", base);
++		snd_draw[id] = SV_CSPrecacheSound (file);
++	}
++}
++
+ /*
+ ==================
+ SV_CSPrecache: called right before sv.state = ss_active.
+@@ -67,6 +246,10 @@ void SV_CSPrecache (void)
+ 	const wpn_def_t	*w;
+ 
+ 	memset (viewmodel, 0, sizeof(viewmodel));
++	memset (snd_fire, 0, sizeof(snd_fire));
++	memset (snd_clipout, 0, sizeof(snd_clipout));
++	memset (snd_clipin, 0, sizeof(snd_clipin));
++	memset (snd_draw, 0, sizeof(snd_draw));
+ 	if (!cs_wpn.value)
+ 		return;
+ 	for (id = 1; id < WPN_MAXID; id++)
+@@ -74,6 +257,7 @@ void SV_CSPrecache (void)
+ 		w = Wpn_Def (id);
+ 		if (!w)
+ 			continue;
++		slot = -1;
+ 		// cstrike/models/v_<weapon>.mdl, or cstrike/models/mdl/v_<weapon>.mdl
+ 		sprintf (name, "models/v_%s.mdl", SV_CSViewModelFile (w));
+ 		COM_FOpenFile (name, &f);
+@@ -83,13 +267,19 @@ void SV_CSPrecache (void)
+ 			COM_FOpenFile (name, &f);
+ 		}
+ 		if (!f)
++		{
++			SV_CSPrecacheSounds (id, w, -1);
+ 			continue;
++		}
+ 		fclose (f);
+ 		for (slot = 0; slot < MAX_MODELS && sv.model_precache[slot]; slot++)
+ 			if (!strcmp (sv.model_precache[slot], name))
+ 				break;
+ 		if (slot >= MAX_MODELS)
++		{
++			SV_CSPrecacheSounds (id, w, -1);
+ 			continue;		// table full
++		}
+ 		if (!sv.model_precache[slot])
+ 		{
+ 			copy = Hunk_AllocName (strlen (name) + 1, "wpnmdl");
+@@ -98,6 +288,7 @@ void SV_CSPrecache (void)
+ 			sv.models[slot] = Mod_ForName (copy, true);
+ 		}
+ 		viewmodel[id] = sv.model_precache[slot];
++		SV_CSPrecacheSounds (id, w, slot);
+ 	}
+ }
+ 
+@@ -137,6 +328,84 @@ static void SV_CSAnim (wslot_t *s, int trig)
+ 	s->animframe = (s->animctr << 2) | (trig & 3);
+ }
+ 
++/*
++==================
++Sounds.  Fire plays on CHAN_WEAPON (1); reload and draw use CHAN_ITEM (3) so a shot does not cut them off.
++==================
++*/
++static void SV_CSPlay (edict_t *ent, int channel, char *name)
++{
++	if (name && cs_wpnsound.value)
++		SV_StartSound (ent, channel, name, 255, 1.0f);	// attenuation 1 = ATTN_NORM
++}
++
++static void SV_CSSoundFire (edict_t *ent, wslot_t *s)
++{
++	int		id = s->p.weapon;
++	int		n;
++
++	if (id <= 0 || id >= WPN_MAXID || !snd_fire[id][0])
++		return;
++	n = snd_fire[id][1] ? 2 : 1;
++	s->sndalt = (s->sndalt + 1) % n;
++	SV_CSPlay (ent, 1, snd_fire[id][s->sndalt]);
++}
++
++// a weapon was taken out: drop any timed sounds of the one before and play the draw sound
++static void SV_CSSoundDraw (edict_t *ent, wslot_t *s)
++{
++	int		id = s->p.weapon;
++
++	s->npend = 0;
++	if (id > 0 && id < WPN_MAXID)
++		SV_CSPlay (ent, 3, snd_draw[id]);
++}
++
++// a reload started: clip out a third of the way in, clip in at two thirds (the model events of real CS times differ per weapon)
++static void SV_CSSoundReload (wslot_t *s, float now)
++{
++	int		id = s->p.weapon;
++	float	dur = s->p.reloaddone - now;
++
++	s->npend = 0;
++	if (id <= 0 || id >= WPN_MAXID || dur <= 0)
++		return;
++	if (snd_clipout[id])
++	{
++		s->pendtime[s->npend] = now + dur * 0.33f;
++		s->pendname[s->npend++] = snd_clipout[id];
++	}
++	if (snd_clipin[id])
++	{
++		s->pendtime[s->npend] = now + dur * 0.66f;
++		s->pendname[s->npend++] = snd_clipin[id];
++	}
++}
++
++static void SV_CSSoundPending (edict_t *ent, wslot_t *s, float now)
++{
++	int		i, k = 0;
++
++	if (!s->npend)
++		return;
++	if (s->p.reloaddone <= 0)		// the reload ended or was cancelled
++	{
++		s->npend = 0;
++		return;
++	}
++	for (i = 0; i < s->npend; i++)
++	{
++		if (now >= s->pendtime[i])
++			SV_CSPlay (ent, 3, s->pendname[i]);
++		else
++		{
++			s->pendtime[k] = s->pendtime[i];
++			s->pendname[k++] = s->pendname[i];
++		}
++	}
++	s->npend = k;
++}
++
+ float SV_CSWeaponMaxSpeed (int clientnum)
+ {
+ 	wslot_t	*s;
+@@ -289,6 +558,7 @@ static void SV_CSInitLoadout (edict_t *ent, wslot_t *s)
+ 	s->lastweapon = s->p.weapon;
+ 	s->init = 1;
+ 	SV_CSAnim (s, CSANIM_DRAW);
++	SV_CSSoundDraw (ent, s);
+ }
+ 
+ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
+@@ -336,8 +606,12 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
+ 	if (in.attack && w->clipsize > 0 && s->p.clip[w->id] <= 0 && s->p.reloaddone <= 0)
+ 		Wpn_Reload (&s->p, now);		// auto reload on an empty magazine
+ 	if (s->p.reloaddone > 0 && !s->reloading)
++	{
+ 		SV_CSAnim (s, CSANIM_RELOAD);
++		SV_CSSoundReload (s, now);
++	}
+ 	s->reloading = s->p.reloaddone > 0;
++	SV_CSSoundPending (ent, s, now);
+ 
+ 	if (Wpn_PrimaryAttack (&s->p, &in, now, &s->seed, &shot))
+ 	{
+@@ -347,6 +621,7 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
+ 		ent->v.punchangle[0] = s->p.punch[0];
+ 		ent->v.punchangle[1] = s->p.punch[1];
+ 		SV_CSAnim (s, CSANIM_FIRE);
++		SV_CSSoundFire (ent, s);
+ 	}
+ 
+ 	if (s->lastweapon != s->p.weapon)
+@@ -354,6 +629,7 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
+ 		s->lastweapon = s->p.weapon;
+ 		s->reloading = 0;
+ 		SV_CSAnim (s, CSANIM_DRAW);
++		SV_CSSoundDraw (ent, s);
+ 	}
+ }
+ 
+@@ -500,6 +776,7 @@ static void CS_Weapons_f (void)
+ void SV_CSWeaponInit (void)
+ {
+ 	Cvar_RegisterVariable (&cs_wpn);
++	Cvar_RegisterVariable (&cs_wpnsound);
+ 	Cmd_AddCommand ("cs_give", CS_Give_f);
+ 	Cmd_AddCommand ("cs_use", CS_Use_f);
+ 	Cmd_AddCommand ("cs_reload", CS_Reload_f);

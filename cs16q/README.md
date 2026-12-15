@@ -182,7 +182,12 @@ hides `.button0` from the progs so QuakeC never fires its own weapons; `SV_ReadC
   0 = `.weaponframe` is a sequence number again). Draw plays when a weapon is taken out (a new model on the view entity), fire on each shot, reload when a reload starts.
   Early or illegal triggers follow the table in "Animation state machine" (no firing mid-reload, a short early shot is remembered). Holster is not sent: the model switches at once.
 - Numbers are stock CS 1.6 as best remembered for the first ten weapons; the other 15 (and every spread coefficient) are approximations. Check them against ReGameDLL before trusting them.
-- Not done: firing sounds (the model's own 5004 events do play if the sound files exist), the scope overlay / FOV, muzzle flash, bullet decals, shields,
+- Weapon sounds (`sv_wpn.c`, cvar `cs_wpnsound 1`, 0 = off): `SV_CSPrecache` precaches `sound/weapons/<file>.wav` for each file that exists (`sounds/weapons/` is tried
+  too, loose files only, by naming the sound `../sounds/weapons/<file>.wav`). A shot plays the weapon's fire sound (`ak47-1.wav`, `ak47-2.wav` alternate, names in `firesounds[]`,
+  from memory) on CHAN_WEAPON. Reload plays `<weapon>_clipout.wav` / `<weapon>_clipin.wav` a third and two thirds into the reload, draw plays `<weapon>_deploy.wav`
+  (`knife_deploy1.wav`), both on CHAN_ITEM, and only for a weapon whose view model has no 5004 event in a sequence labelled reload / draw, since `gl_studio.c` plays those
+  events itself. Dry fire, silenced / burst sounds, shell-by-shell shotgun reload sounds and the footsteps are not done. Not run: no sound files were available to test with.
+- Not done: the scope overlay / FOV, muzzle flash, bullet decals, shields,
   grenades, C4, silencer / burst / glock mode switches, buy system, real shell-by-shell shotgun reload (approximated as reload time per missing shell), real material-based
   penetration, drop / pick up of weapons. The glue is syntax-checked against the real WinQuake headers but has not been run with a real `progs.dat`:
   stock QuakeC may overwrite `.currentammo` / `.weaponmodel` after the hook.
