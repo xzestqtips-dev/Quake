@@ -40,7 +40,7 @@ solid_edge items only clip against bsp models.
 */
 
 cvar_t	sv_friction = {"sv_friction","4",false,true};
-cvar_t	sv_stopspeed = {"sv_stopspeed","100"};
+cvar_t	sv_stopspeed = {"sv_stopspeed","75"};	// cs16q: CS 1.6 default
 cvar_t	sv_gravity = {"sv_gravity","800",false,true};
 cvar_t	sv_maxvelocity = {"sv_maxvelocity","2000"};
 cvar_t	sv_nostep = {"sv_nostep","0"};
@@ -1056,6 +1056,8 @@ SV_Physics_Client
 Player character actions
 ================
 */
+qboolean SV_CSMoveConsume (int clientnum);
+
 void SV_Physics_Client (edict_t	*ent, int num)
 {
 	if ( ! svs.clients[num-1].active )
@@ -1086,6 +1088,8 @@ void SV_Physics_Client (edict_t	*ent, int num)
 	case MOVETYPE_WALK:
 		if (!SV_RunThink (ent))
 			return;
+		if (SV_CSMoveConsume (num))
+			break;	// cs16q: pm_cs.c already moved this player (gravity, friction, steps, water included)
 		if (!SV_CheckWater (ent) && ! ((int)ent->v.flags & FL_WATERJUMP) )
 			SV_AddGravity (ent);
 		SV_CheckStuck (ent);
@@ -1107,12 +1111,16 @@ void SV_Physics_Client (edict_t	*ent, int num)
 	case MOVETYPE_FLY:
 		if (!SV_RunThink (ent))
 			return;
+		if (SV_CSMoveConsume (num))
+			break;
 		SV_FlyMove (ent, host_frametime, NULL);
 		break;
 		
 	case MOVETYPE_NOCLIP:
 		if (!SV_RunThink (ent))
 			return;
+		if (SV_CSMoveConsume (num))
+			break;
 		VectorMA (ent->v.origin, host_frametime, ent->v.velocity, ent->v.origin);
 		break;
 		

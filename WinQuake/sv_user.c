@@ -165,7 +165,7 @@ SV_Accelerate
 ==============
 */
 cvar_t	sv_maxspeed = {"sv_maxspeed", "320", false, true};
-cvar_t	sv_accelerate = {"sv_accelerate", "10"};
+cvar_t	sv_accelerate = {"sv_accelerate", "5"};	// cs16q: CS 1.6 default
 #if 0
 void SV_Accelerate (vec3_t wishvel)
 {
@@ -377,9 +377,13 @@ the move fields specify an intended velocity in pix/sec
 the angle fields specify an exact angular motion in degrees
 ===================
 */
+qboolean SV_CSMoveWanted (edict_t *ent);
+void SV_CSMove (edict_t *ent, usercmd_t *ucmd, int clientnum);
+
 void SV_ClientThink (void)
 {
 	vec3_t		v_angle;
+	qboolean	cs;
 
 	if (sv_player->v.movetype == MOVETYPE_NONE)
 		return;
@@ -389,7 +393,10 @@ void SV_ClientThink (void)
 	origin = sv_player->v.origin;
 	velocity = sv_player->v.velocity;
 
-	DropPunchAngle ();
+	// cs16q: Counter-Strike 1.6 movement (pm_cs.c) replaces Quake's accelerate/friction/jump/duck
+	cs = SV_CSMoveWanted (sv_player);
+	if (!cs)
+		DropPunchAngle ();
 	
 //
 // if dead, behave differently
@@ -409,6 +416,12 @@ void SV_ClientThink (void)
 	{
 		angles[PITCH] = -v_angle[PITCH]/3;
 		angles[YAW] = v_angle[YAW];
+	}
+
+	if (cs)
+	{
+		SV_CSMove (sv_player, &host_client->cmd, host_client - svs.clients);
+		return;
 	}
 
 	if ( (int)sv_player->v.flags & FL_WATERJUMP )
@@ -461,6 +474,7 @@ void SV_ReadClientMove (usercmd_t *move)
 	bits = MSG_ReadByte ();
 	host_client->edict->v.button0 = bits & 1;
 	host_client->edict->v.button2 = (bits & 2)>>1;
+	host_client->edict->v.button1 = (bits & 4)>>2;	// cs16q: duck
 
 	i = MSG_ReadByte ();
 	if (i)

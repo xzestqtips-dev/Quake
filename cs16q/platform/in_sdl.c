@@ -196,7 +196,7 @@ void IN_Init (void)
 	memset (fingers, 0, sizeof fingers);
 
 	/* touch buttons send AUX keys: give them their commands */
-	Cbuf_AddText ("bind AUX1 +attack\nbind AUX2 +jump\nbind AUX3 +movedown\nbind AUX4 \"impulse 10\"\n");
+	Cbuf_AddText ("bind AUX1 +attack\nbind AUX2 +jump\nbind AUX3 +duck\nbind AUX4 \"impulse 10\"\n");
 }
 
 void IN_Shutdown (void)

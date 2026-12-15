@@ -49,7 +49,7 @@ state bit 2 is edge triggered on the down to up transition
 kbutton_t	in_mlook, in_klook;
 kbutton_t	in_left, in_right, in_forward, in_back;
 kbutton_t	in_lookup, in_lookdown, in_moveleft, in_moveright;
-kbutton_t	in_strafe, in_speed, in_use, in_jump, in_attack;
+kbutton_t	in_strafe, in_speed, in_use, in_jump, in_attack, in_duck;
 kbutton_t	in_up, in_down;
 
 int			in_impulse;
@@ -155,6 +155,8 @@ void IN_UseDown (void) {KeyDown(&in_use);}
 void IN_UseUp (void) {KeyUp(&in_use);}
 void IN_JumpDown (void) {KeyDown(&in_jump);}
 void IN_JumpUp (void) {KeyUp(&in_jump);}
+void IN_DuckDown (void) {KeyDown(&in_duck);}
+void IN_DuckUp (void) {KeyUp(&in_duck);}
 
 void IN_Impulse (void) {in_impulse=Q_atoi(Cmd_Argv(1));}
 
@@ -210,11 +212,11 @@ float CL_KeyState (kbutton_t *key)
 //==========================================================================
 
 cvar_t	cl_upspeed = {"cl_upspeed","200"};
-cvar_t	cl_forwardspeed = {"cl_forwardspeed","200", true};
-cvar_t	cl_backspeed = {"cl_backspeed","200", true};
-cvar_t	cl_sidespeed = {"cl_sidespeed","350"};
+cvar_t	cl_forwardspeed = {"cl_forwardspeed","400", true};	// cs16q: CS 1.6 values
+cvar_t	cl_backspeed = {"cl_backspeed","400", true};
+cvar_t	cl_sidespeed = {"cl_sidespeed","400"};
 
-cvar_t	cl_movespeedkey = {"cl_movespeedkey","2.0"};
+cvar_t	cl_movespeedkey = {"cl_movespeedkey","0.52"};	// +speed is "walk" in CS
 
 cvar_t	cl_yawspeed = {"cl_yawspeed","140"};
 cvar_t	cl_pitchspeed = {"cl_pitchspeed","150"};
@@ -368,6 +370,10 @@ void CL_SendMove (usercmd_t *cmd)
 	if (in_jump.state & 3)
 		bits |= 2;
 	in_jump.state &= ~2;
+
+	if (in_duck.state & 3)
+		bits |= 4;
+	in_duck.state &= ~2;
 	
     MSG_WriteByte (&buf, bits);
 
@@ -438,6 +444,8 @@ void CL_InitInput (void)
 	Cmd_AddCommand ("-use", IN_UseUp);
 	Cmd_AddCommand ("+jump", IN_JumpDown);
 	Cmd_AddCommand ("-jump", IN_JumpUp);
+	Cmd_AddCommand ("+duck", IN_DuckDown);
+	Cmd_AddCommand ("-duck", IN_DuckUp);
 	Cmd_AddCommand ("impulse", IN_Impulse);
 	Cmd_AddCommand ("+klook", IN_KLookDown);
 	Cmd_AddCommand ("-klook", IN_KLookUp);

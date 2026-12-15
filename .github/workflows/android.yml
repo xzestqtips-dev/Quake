@@ -28,6 +28,12 @@ jobs:
             -Ics16q/engine cs16q/engine/studio.c cs16q/engine/studio_pose.c cs16q/engine/studio_anim.c cs16q/engine/studio_draw.c cs16q/tests/studio_test.c -lm -o studio_test
           ./studio_test 300000
 
+      - name: CS 1.6 movement tests
+        run: |
+          gcc -std=gnu89 -g -O1 -Wall -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+            -Ics16q/engine cs16q/engine/pm_cs.c cs16q/tests/pm_test.c -lm -o pm_test
+          ./pm_test
+
       - name: Fetch SDL3 and gl4es
         run: cs16q/android/fetch-deps.sh
 

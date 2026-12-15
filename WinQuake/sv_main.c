@@ -33,6 +33,8 @@ char	localmodels[MAX_MODELS][5];			// inline model names for precache
 SV_Init
 ===============
 */
+void SV_CSInit (void);
+
 void SV_Init (void)
 {
 	int		i;
@@ -57,6 +59,7 @@ void SV_Init (void)
 	Cvar_RegisterVariable (&sv_idealpitchscale);
 	Cvar_RegisterVariable (&sv_aim);
 	Cvar_RegisterVariable (&sv_nostep);
+	SV_CSInit ();	// cs16q: cs_move, sv_airaccelerate, ...
 
 	for (i=0 ; i<MAX_MODELS ; i++)
 		sprintf (localmodels[i], "*%i", i);

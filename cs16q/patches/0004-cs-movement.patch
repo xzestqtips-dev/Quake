@@ -1,0 +1,187 @@
+diff --git a/WinQuake/cl_input.c b/WinQuake/cl_input.c
+index 5327b73..6dd9ee3 100644
+--- a/WinQuake/cl_input.c
++++ b/WinQuake/cl_input.c
+@@ -49,7 +49,7 @@ state bit 2 is edge triggered on the down to up transition
+ kbutton_t	in_mlook, in_klook;
+ kbutton_t	in_left, in_right, in_forward, in_back;
+ kbutton_t	in_lookup, in_lookdown, in_moveleft, in_moveright;
+-kbutton_t	in_strafe, in_speed, in_use, in_jump, in_attack;
++kbutton_t	in_strafe, in_speed, in_use, in_jump, in_attack, in_duck;
+ kbutton_t	in_up, in_down;
+ 
+ int			in_impulse;
+@@ -155,6 +155,8 @@ void IN_UseDown (void) {KeyDown(&in_use);}
+ void IN_UseUp (void) {KeyUp(&in_use);}
+ void IN_JumpDown (void) {KeyDown(&in_jump);}
+ void IN_JumpUp (void) {KeyUp(&in_jump);}
++void IN_DuckDown (void) {KeyDown(&in_duck);}
++void IN_DuckUp (void) {KeyUp(&in_duck);}
+ 
+ void IN_Impulse (void) {in_impulse=Q_atoi(Cmd_Argv(1));}
+ 
+@@ -210,11 +212,11 @@ float CL_KeyState (kbutton_t *key)
+ //==========================================================================
+ 
+ cvar_t	cl_upspeed = {"cl_upspeed","200"};
+-cvar_t	cl_forwardspeed = {"cl_forwardspeed","200", true};
+-cvar_t	cl_backspeed = {"cl_backspeed","200", true};
+-cvar_t	cl_sidespeed = {"cl_sidespeed","350"};
++cvar_t	cl_forwardspeed = {"cl_forwardspeed","400", true};	// cs16q: CS 1.6 values
++cvar_t	cl_backspeed = {"cl_backspeed","400", true};
++cvar_t	cl_sidespeed = {"cl_sidespeed","400"};
+ 
+-cvar_t	cl_movespeedkey = {"cl_movespeedkey","2.0"};
++cvar_t	cl_movespeedkey = {"cl_movespeedkey","0.52"};	// +speed is "walk" in CS
+ 
+ cvar_t	cl_yawspeed = {"cl_yawspeed","140"};
+ cvar_t	cl_pitchspeed = {"cl_pitchspeed","150"};
+@@ -368,6 +370,10 @@ void CL_SendMove (usercmd_t *cmd)
+ 	if (in_jump.state & 3)
+ 		bits |= 2;
+ 	in_jump.state &= ~2;
++
++	if (in_duck.state & 3)
++		bits |= 4;
++	in_duck.state &= ~2;
+ 	
+     MSG_WriteByte (&buf, bits);
+ 
+@@ -438,6 +444,8 @@ void CL_InitInput (void)
+ 	Cmd_AddCommand ("-use", IN_UseUp);
+ 	Cmd_AddCommand ("+jump", IN_JumpDown);
+ 	Cmd_AddCommand ("-jump", IN_JumpUp);
++	Cmd_AddCommand ("+duck", IN_DuckDown);
++	Cmd_AddCommand ("-duck", IN_DuckUp);
+ 	Cmd_AddCommand ("impulse", IN_Impulse);
+ 	Cmd_AddCommand ("+klook", IN_KLookDown);
+ 	Cmd_AddCommand ("-klook", IN_KLookUp);
+diff --git a/WinQuake/sv_main.c b/WinQuake/sv_main.c
+index deda690..2f29f21 100644
+--- a/WinQuake/sv_main.c
++++ b/WinQuake/sv_main.c
+@@ -33,6 +33,8 @@ char	localmodels[MAX_MODELS][5];			// inline model names for precache
+ SV_Init
+ ===============
+ */
++void SV_CSInit (void);
++
+ void SV_Init (void)
+ {
+ 	int		i;
+@@ -57,6 +59,7 @@ void SV_Init (void)
+ 	Cvar_RegisterVariable (&sv_idealpitchscale);
+ 	Cvar_RegisterVariable (&sv_aim);
+ 	Cvar_RegisterVariable (&sv_nostep);
++	SV_CSInit ();	// cs16q: cs_move, sv_airaccelerate, ...
+ 
+ 	for (i=0 ; i<MAX_MODELS ; i++)
+ 		sprintf (localmodels[i], "*%i", i);
+diff --git a/WinQuake/sv_phys.c b/WinQuake/sv_phys.c
+index e13c0e4..eb80ea2 100644
+--- a/WinQuake/sv_phys.c
++++ b/WinQuake/sv_phys.c
+@@ -40,7 +40,7 @@ solid_edge items only clip against bsp models.
+ */
+ 
+ cvar_t	sv_friction = {"sv_friction","4",false,true};
+-cvar_t	sv_stopspeed = {"sv_stopspeed","100"};
++cvar_t	sv_stopspeed = {"sv_stopspeed","75"};	// cs16q: CS 1.6 default
+ cvar_t	sv_gravity = {"sv_gravity","800",false,true};
+ cvar_t	sv_maxvelocity = {"sv_maxvelocity","2000"};
+ cvar_t	sv_nostep = {"sv_nostep","0"};
+@@ -1056,6 +1056,8 @@ SV_Physics_Client
+ Player character actions
+ ================
+ */
++qboolean SV_CSMoveConsume (int clientnum);
++
+ void SV_Physics_Client (edict_t	*ent, int num)
+ {
+ 	if ( ! svs.clients[num-1].active )
+@@ -1086,6 +1088,8 @@ void SV_Physics_Client (edict_t	*ent, int num)
+ 	case MOVETYPE_WALK:
+ 		if (!SV_RunThink (ent))
+ 			return;
++		if (SV_CSMoveConsume (num))
++			break;	// cs16q: pm_cs.c already moved this player (gravity, friction, steps, water included)
+ 		if (!SV_CheckWater (ent) && ! ((int)ent->v.flags & FL_WATERJUMP) )
+ 			SV_AddGravity (ent);
+ 		SV_CheckStuck (ent);
+@@ -1107,12 +1111,16 @@ void SV_Physics_Client (edict_t	*ent, int num)
+ 	case MOVETYPE_FLY:
+ 		if (!SV_RunThink (ent))
+ 			return;
++		if (SV_CSMoveConsume (num))
++			break;
+ 		SV_FlyMove (ent, host_frametime, NULL);
+ 		break;
+ 		
+ 	case MOVETYPE_NOCLIP:
+ 		if (!SV_RunThink (ent))
+ 			return;
++		if (SV_CSMoveConsume (num))
++			break;
+ 		VectorMA (ent->v.origin, host_frametime, ent->v.velocity, ent->v.origin);
+ 		break;
+ 		
+diff --git a/WinQuake/sv_user.c b/WinQuake/sv_user.c
+index 1163949..721fd97 100644
+--- a/WinQuake/sv_user.c
++++ b/WinQuake/sv_user.c
+@@ -165,7 +165,7 @@ SV_Accelerate
+ ==============
+ */
+ cvar_t	sv_maxspeed = {"sv_maxspeed", "320", false, true};
+-cvar_t	sv_accelerate = {"sv_accelerate", "10"};
++cvar_t	sv_accelerate = {"sv_accelerate", "5"};	// cs16q: CS 1.6 default
+ #if 0
+ void SV_Accelerate (vec3_t wishvel)
+ {
+@@ -377,9 +377,13 @@ the move fields specify an intended velocity in pix/sec
+ the angle fields specify an exact angular motion in degrees
+ ===================
+ */
++qboolean SV_CSMoveWanted (edict_t *ent);
++void SV_CSMove (edict_t *ent, usercmd_t *ucmd, int clientnum);
++
+ void SV_ClientThink (void)
+ {
+ 	vec3_t		v_angle;
++	qboolean	cs;
+ 
+ 	if (sv_player->v.movetype == MOVETYPE_NONE)
+ 		return;
+@@ -389,7 +393,10 @@ void SV_ClientThink (void)
+ 	origin = sv_player->v.origin;
+ 	velocity = sv_player->v.velocity;
+ 
+-	DropPunchAngle ();
++	// cs16q: Counter-Strike 1.6 movement (pm_cs.c) replaces Quake's accelerate/friction/jump/duck
++	cs = SV_CSMoveWanted (sv_player);
++	if (!cs)
++		DropPunchAngle ();
+ 	
+ //
+ // if dead, behave differently
+@@ -411,6 +418,12 @@ void SV_ClientThink (void)
+ 		angles[YAW] = v_angle[YAW];
+ 	}
+ 
++	if (cs)
++	{
++		SV_CSMove (sv_player, &host_client->cmd, host_client - svs.clients);
++		return;
++	}
++
+ 	if ( (int)sv_player->v.flags & FL_WATERJUMP )
+ 	{
+ 		SV_WaterJump ();
+@@ -461,6 +474,7 @@ void SV_ReadClientMove (usercmd_t *move)
+ 	bits = MSG_ReadByte ();
+ 	host_client->edict->v.button0 = bits & 1;
+ 	host_client->edict->v.button2 = (bits & 2)>>1;
++	host_client->edict->v.button1 = (bits & 4)>>2;	// cs16q: duck
+ 
+ 	i = MSG_ReadByte ();
+ 	if (i)
