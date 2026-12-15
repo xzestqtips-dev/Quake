@@ -262,6 +262,9 @@ static int				anim_gen[STUDIO_SLOTS];
 static int				reqframe[STUDIO_SLOTS];		/* last e->frame the game asked for */
 
 static cvar_t	studio_crossfade = {"studio_crossfade", "1"};	/* multiplies crossfade times; 0 = hard cuts */
+/* 1: the view model's e->frame (weaponframe) is a trigger code from sv_wpn.c, (counter << 2) | trigger with trigger
+ * 0 draw, 1 fire, 2 reload, 3 holster; 0: it is a sequence number, as in QuakeC. */
+static cvar_t	studio_wpnproto = {"studio_wpnproto", "1"};
 
 static int Studio_Slot (entity_t *e)
 {
@@ -389,7 +392,22 @@ void R_DrawStudioModel (entity_t *e)
 	if (a)
 	{
 		a->fade_scale = studio_crossfade.value > 0 ? studio_crossfade.value : 0;
-		if (a->state == SA_NONE || reqframe[slot] != e->frame)
+		if (e == &cl.viewent && studio_wpnproto.value)
+		{
+			if (reqframe[slot] < 0)						/* new model on the view entity: take it out */
+			{
+				reqframe[slot] = e->frame;
+				Studio_AnimTrigger (a, STRIG_DRAW, cl.time);
+				if (a->state == SA_NONE)				/* no draw sequence: just idle */
+					Studio_AnimPlaySeq (a, a->set.idle >= 0 ? a->set.idle : 0, cl.time);
+			}
+			else if (reqframe[slot] != e->frame)		/* the counter moved: a new event */
+			{
+				reqframe[slot] = e->frame;
+				Studio_AnimTrigger (a, (studio_trigger_t)(e->frame & 3), cl.time);
+			}
+		}
+		else if (a->state == SA_NONE || reqframe[slot] != e->frame)
 		{
 			reqframe[slot] = e->frame;
 			Studio_AnimPlaySeq (a, seq, cl.time);		/* the game picked a sequence */
@@ -577,6 +595,7 @@ static void Studio_State_f (void)
 void Studio_Init (void)
 {
 	Cvar_RegisterVariable (&studio_crossfade);
+	Cvar_RegisterVariable (&studio_wpnproto);
 	Cmd_AddCommand ("studio_info", Studio_Info_f);
 	Cmd_AddCommand ("studio_draw", Studio_Trigger_f);
 	Cmd_AddCommand ("studio_fire", Studio_Trigger_f);

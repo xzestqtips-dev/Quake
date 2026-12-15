@@ -3,7 +3,7 @@
 GLQuake (id-Software/Quake, GPL) with an SDL3 platform layer. Base for the CS 1.6 port.
 
 Drop this folder into the root of your fork, next to `WinQuake/`. The engine files in `WinQuake/` are
-untouched except for the hooks: `git apply cs16q/patches/0001-studio-hooks.patch` then `0002-hooks.patch`, then `0003-no-quake-data.patch`, then `0004-cs-movement.patch`, then `0005-cs-hulls-speed-jump.patch`, then `0006-cs-weapons.patch` (from the repo root;
+untouched except for the hooks: `git apply cs16q/patches/0001-studio-hooks.patch` then `0002-hooks.patch`, then `0003-no-quake-data.patch`, then `0004-cs-movement.patch`, then `0005-cs-hulls-speed-jump.patch`, then `0006-cs-weapons.patch` (from the repo root; the weapon view model animation hook, one line in `SV_WriteClientdataToMessage`, is in `0007-cs-weapon-anim.patch`;
 adds `mod_studio`, `model_t.studio`, the `IDST` case in `Mod_LoadModel`, and `mod_studio` in `R_StoreEfrags`,
 which would otherwise `Sys_Error` on a studio entity).
 
@@ -175,9 +175,14 @@ hides `.button0` from the progs so QuakeC never fires its own weapons; `SV_ReadC
   is switched off around the call so Quake armor does not absorb twice. Without `T_Damage` in the progs the health is reduced directly.
 - Max speed: `pm.clientmaxspeed` follows `Wpn_MaxSpeed` (scoped values included) unless the progs declare `.maxspeed`, which still wins.
 - HUD: `.currentammo` = magazine, `.ammo_shells` = reserve, view punch in `.punchangle`.
-- View models: `models/v_<weapon>.mdl` (`v_mp5.mdl` for the MP5) are precached if the file exists and set in `.weaponmodel` when the weapon changes.
+- View models: `cstrike/models/v_<weapon>.mdl` (`v_mp5.mdl` for the MP5; `cstrike/models/mdl/v_<weapon>.mdl` is tried too) are precached if the file exists. Run with `-game cstrike`.
+- View model animation: `SV_CSClientData` (called at the top of `SV_WriteClientdataToMessage`, after the progs ran, so QuakeC cannot overwrite it) sets `.weaponmodel`,
+  `.currentammo`, `.ammo_shells` and `.weaponframe`. For a CS weapon `.weaponframe` is a trigger code, `(counter << 2) | trigger` (0 draw, 1 fire, 2 reload); the counter
+  moves on every event so a repeated trigger still changes the byte. `gl_studio.c` feeds it to the animation state machine (`R_DrawStudioModel`, cvar `studio_wpnproto 1`;
+  0 = `.weaponframe` is a sequence number again). Draw plays when a weapon is taken out (a new model on the view entity), fire on each shot, reload when a reload starts.
+  Early or illegal triggers follow the table in "Animation state machine" (no firing mid-reload, a short early shot is remembered). Holster is not sent: the model switches at once.
 - Numbers are stock CS 1.6 as best remembered for the first ten weapons; the other 15 (and every spread coefficient) are approximations. Check them against ReGameDLL before trusting them.
-- Not done: view model animation triggers (`R_StudioTrigger` is not called from the server yet), firing sounds, the scope overlay / FOV, muzzle flash, bullet decals, shields,
+- Not done: firing sounds (the model's own 5004 events do play if the sound files exist), the scope overlay / FOV, muzzle flash, bullet decals, shields,
   grenades, C4, silencer / burst / glock mode switches, buy system, real shell-by-shell shotgun reload (approximated as reload time per missing shell), real material-based
   penetration, drop / pick up of weapons. The glue is syntax-checked against the real WinQuake headers but has not been run with a real `progs.dat`:
   stock QuakeC may overwrite `.currentammo` / `.weaponmodel` after the hook.

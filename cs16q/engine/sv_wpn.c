@@ -6,6 +6,11 @@
  * SV_CSAttackInput()       the client's attack bit, kept here so QuakeC never sees button0 (it would fire its own weapons)
  * SV_CSWeaponFrame()       per player, per server frame: think, fire, trace, damage
  * SV_CSWeaponMaxSpeed()    speed limit of the weapon in hand, -1 if CS weapons are not driving this player
+ * SV_CSClientData()        called just before the clientdata message is built: view model, weaponframe, ammo
+ *
+ * View model animation: .weaponframe carries (counter << 2) | trigger, trigger 0 draw, 1 fire, 2 reload.  The counter
+ * changes on every event, so repeating a trigger still changes the byte.  The client (gl_studio.c) feeds it to the
+ * animation state machine; see studio_wpnproto.
  *
  * Damage goes through the progs' T_Damage so kills, scores and pain sounds still work; CS armor is applied here
  * and Quake's own armor is switched off around the call.
@@ -29,7 +34,9 @@ typedef struct
 	int				attack;			// client's attack bit
 	int				wantreload;
 	int				lastweapon;
-	int				model_ofs[WPN_MAXID];	// string offsets of the view models, 0 = not available
+	int				reloading;		// a reload was running at the end of the last frame
+	int				animctr;		// view model trigger counter (6 bits)
+	int				animframe;		// what goes out as .weaponframe: counter << 2 | trigger
 	unsigned int	seed;
 	wpn_player_t	p;
 } wslot_t;
@@ -67,8 +74,14 @@ void SV_CSPrecache (void)
 		w = Wpn_Def (id);
 		if (!w)
 			continue;
+		// cstrike/models/v_<weapon>.mdl, or cstrike/models/mdl/v_<weapon>.mdl
 		sprintf (name, "models/v_%s.mdl", SV_CSViewModelFile (w));
 		COM_FOpenFile (name, &f);
+		if (!f)
+		{
+			sprintf (name, "models/mdl/v_%s.mdl", SV_CSViewModelFile (w));
+			COM_FOpenFile (name, &f);
+		}
 		if (!f)
 			continue;
 		fclose (f);
@@ -112,6 +125,16 @@ void SV_CSAttackInput (int clientnum, int attack)
 	if (clientnum < 0 || clientnum >= MAX_SCOREBOARD)
 		return;
 	slots[clientnum].attack = attack;
+}
+
+#define CSANIM_DRAW		0
+#define CSANIM_FIRE		1
+#define CSANIM_RELOAD	2
+
+static void SV_CSAnim (wslot_t *s, int trig)
+{
+	s->animctr = (s->animctr + 1) & 63;
+	s->animframe = (s->animctr << 2) | (trig & 3);
 }
 
 float SV_CSWeaponMaxSpeed (int clientnum)
@@ -263,21 +286,9 @@ static void SV_CSInitLoadout (edict_t *ent, wslot_t *s)
 	Wpn_Give (&s->p, WPN_USP);
 	Wpn_Select (&s->p, WPN_USP, (float)sv.time);
 	s->p.nextattack = (float)sv.time;
+	s->lastweapon = s->p.weapon;
 	s->init = 1;
-}
-
-static void SV_CSUpdateHud (edict_t *ent, wslot_t *s)
-{
-	const wpn_def_t	*w = Wpn_Def (s->p.weapon);
-
-	if (!w || w->clipsize <= 0)
-	{
-		ent->v.currentammo = 0;
-		ent->v.ammo_shells = 0;
-		return;
-	}
-	ent->v.currentammo = s->p.clip[w->id];
-	ent->v.ammo_shells = s->p.ammo[w->ammotype];
+	SV_CSAnim (s, CSANIM_DRAW);
 }
 
 void SV_CSWeaponFrame (edict_t *ent, int clientnum)
@@ -324,6 +335,9 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
 	}
 	if (in.attack && w->clipsize > 0 && s->p.clip[w->id] <= 0 && s->p.reloaddone <= 0)
 		Wpn_Reload (&s->p, now);		// auto reload on an empty magazine
+	if (s->p.reloaddone > 0 && !s->reloading)
+		SV_CSAnim (s, CSANIM_RELOAD);
+	s->reloading = s->p.reloaddone > 0;
 
 	if (Wpn_PrimaryAttack (&s->p, &in, now, &s->seed, &shot))
 	{
@@ -332,14 +346,51 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
 			SV_CSBullet (ent, w, start, shot.dir[i]);
 		ent->v.punchangle[0] = s->p.punch[0];
 		ent->v.punchangle[1] = s->p.punch[1];
+		SV_CSAnim (s, CSANIM_FIRE);
 	}
 
 	if (s->lastweapon != s->p.weapon)
 	{
 		s->lastweapon = s->p.weapon;
-		SV_CSSetViewModel (ent, s);
+		s->reloading = 0;
+		SV_CSAnim (s, CSANIM_DRAW);
 	}
-	SV_CSUpdateHud (ent, s);
+}
+
+/*
+==================
+Runs right before SV_WriteClientdataToMessage builds its message, after the progs have run for the frame, so what the
+progs wrote into .weaponmodel / .weaponframe / .currentammo does not reach the client.
+==================
+*/
+void SV_CSClientData (edict_t *ent)
+{
+	int				n = NUM_FOR_EDICT (ent) - 1;
+	wslot_t			*s;
+	const wpn_def_t	*w;
+
+	if (!cs_wpn.value || n < 0 || n >= MAX_SCOREBOARD)
+		return;
+	s = &slots[n];
+	if (!s->init || ent->v.health <= 0)
+		return;
+	w = Wpn_Def (s->p.weapon);
+	if (!w)
+		return;
+
+	SV_CSSetViewModel (ent, s);
+	// with a view model the frame byte is the animation trigger; without one nothing is drawn anyway
+	ent->v.weaponframe = viewmodel[s->p.weapon] ? s->animframe : 0;
+	if (w->clipsize <= 0)
+	{
+		ent->v.currentammo = 0;
+		ent->v.ammo_shells = 0;
+	}
+	else
+	{
+		ent->v.currentammo = s->p.clip[w->id];
+		ent->v.ammo_shells = s->p.ammo[w->ammotype];
+	}
 }
 
 /*

@@ -35,6 +35,7 @@ SV_Init
 */
 void SV_CSInit (void);
 void SV_CSPrecache (void);
+void SV_CSClientData (edict_t *ent);
 
 void SV_Init (void)
 {
@@ -616,6 +617,8 @@ void SV_WriteClientdataToMessage (edict_t *ent, sizebuf_t *msg)
 			MSG_WriteAngle (msg, ent->v.angles[i] );
 		ent->v.fixangle = 0;
 	}
+
+	SV_CSClientData (ent);	// cs16q: CS weapon view model / animation trigger / ammo for this frame
 
 	bits = 0;
 	
