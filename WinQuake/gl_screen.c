@@ -818,6 +818,8 @@ WARNING: be very careful calling this from elsewhere, because the refresh
 needs almost the entire 256k of stack space!
 ==================
 */
+void IN_DrawTouch (void);	// cs16q: platform/in_sdl.c
+
 void SCR_UpdateScreen (void)
 {
 	static float	oldscr_viewsize;
@@ -914,6 +916,7 @@ void SCR_UpdateScreen (void)
 		Sbar_Draw ();
 		SCR_DrawConsole ();	
 		M_Draw ();
+		IN_DrawTouch ();	// cs16q: on-screen touch controls
 	}
 
 	V_UpdatePalette ();

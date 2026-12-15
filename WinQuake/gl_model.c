@@ -32,6 +32,11 @@ void Mod_LoadBrushModel (model_t *mod, void *buffer);
 void Mod_LoadAliasModel (model_t *mod, void *buffer);
 model_t *Mod_LoadModel (model_t *mod, qboolean crash);
 
+// cs16q: GoldSrc studio models (cs16q/engine/gl_studio.c)
+#define IDSTUDIOHEADER	(((unsigned)'T'<<24)+((unsigned)'S'<<16)+((unsigned)'D'<<8)+'I')
+void Mod_LoadStudioModel (model_t *mod, void *buffer);
+void Studio_Init (void);
+
 byte	mod_novis[MAX_MAP_LEAFS/8];
 
 #define	MAX_MOD_KNOWN	512
@@ -49,6 +54,7 @@ void Mod_Init (void)
 {
 	Cvar_RegisterVariable (&gl_subdivide_size);
 	memset (mod_novis, 0xff, sizeof(mod_novis));
+	Studio_Init ();
 }
 
 /*
@@ -293,6 +299,10 @@ model_t *Mod_LoadModel (model_t *mod, qboolean crash)
 		
 	case IDSPRITEHEADER:
 		Mod_LoadSpriteModel (mod, buf);
+		break;
+
+	case IDSTUDIOHEADER:
+		Mod_LoadStudioModel (mod, buf);
 		break;
 	
 	default:

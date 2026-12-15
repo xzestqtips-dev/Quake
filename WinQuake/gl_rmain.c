@@ -599,6 +599,8 @@ void R_DrawAliasModel (entity_t *e)
 R_DrawEntitiesOnList
 =============
 */
+void R_DrawStudioModel (entity_t *e);	// cs16q: engine/gl_studio.c
+
 void R_DrawEntitiesOnList (void)
 {
 	int		i;
@@ -619,6 +621,10 @@ void R_DrawEntitiesOnList (void)
 
 		case mod_brush:
 			R_DrawBrushModel (currententity);
+			break;
+
+		case mod_studio:	// cs16q
+			R_DrawStudioModel (currententity);
 			break;
 
 		default:
@@ -705,7 +711,10 @@ void R_DrawViewModel (void)
 
 	// hack the depth range to prevent view model from poking into walls
 	glDepthRange (gldepthmin, gldepthmin + 0.3*(gldepthmax-gldepthmin));
-	R_DrawAliasModel (currententity);
+	if (currententity->model->type == mod_studio)	// cs16q
+		R_DrawStudioModel (currententity);
+	else
+		R_DrawAliasModel (currententity);
 	glDepthRange (gldepthmin, gldepthmax);
 }
 

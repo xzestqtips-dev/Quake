@@ -1,0 +1,123 @@
+diff --git a/WinQuake/gl_rmain.c b/WinQuake/gl_rmain.c
+index d9bf41e..e2f3a02 100644
+--- a/WinQuake/gl_rmain.c
++++ b/WinQuake/gl_rmain.c
+@@ -599,6 +599,8 @@ void R_DrawAliasModel (entity_t *e)
+ R_DrawEntitiesOnList
+ =============
+ */
++void R_DrawStudioModel (entity_t *e);	// cs16q: engine/gl_studio.c
++
+ void R_DrawEntitiesOnList (void)
+ {
+ 	int		i;
+@@ -621,6 +623,10 @@ void R_DrawEntitiesOnList (void)
+ 			R_DrawBrushModel (currententity);
+ 			break;
+ 
++		case mod_studio:	// cs16q
++			R_DrawStudioModel (currententity);
++			break;
++
+ 		default:
+ 			break;
+ 		}
+@@ -705,7 +711,10 @@ void R_DrawViewModel (void)
+ 
+ 	// hack the depth range to prevent view model from poking into walls
+ 	glDepthRange (gldepthmin, gldepthmin + 0.3*(gldepthmax-gldepthmin));
+-	R_DrawAliasModel (currententity);
++	if (currententity->model->type == mod_studio)	// cs16q
++		R_DrawStudioModel (currententity);
++	else
++		R_DrawAliasModel (currententity);
+ 	glDepthRange (gldepthmin, gldepthmax);
+ }
+ 
+diff --git a/WinQuake/gl_screen.c b/WinQuake/gl_screen.c
+index 8a0c096..b6f66fc 100644
+--- a/WinQuake/gl_screen.c
++++ b/WinQuake/gl_screen.c
+@@ -818,6 +818,8 @@ WARNING: be very careful calling this from elsewhere, because the refresh
+ needs almost the entire 256k of stack space!
+ ==================
+ */
++void IN_DrawTouch (void);	// cs16q: platform/in_sdl.c
++
+ void SCR_UpdateScreen (void)
+ {
+ 	static float	oldscr_viewsize;
+@@ -914,6 +916,7 @@ void SCR_UpdateScreen (void)
+ 		Sbar_Draw ();
+ 		SCR_DrawConsole ();	
+ 		M_Draw ();
++		IN_DrawTouch ();	// cs16q: on-screen touch controls
+ 	}
+ 
+ 	V_UpdatePalette ();
+diff --git a/WinQuake/menu.c b/WinQuake/menu.c
+index c3c7ebd..9857247 100644
+--- a/WinQuake/menu.c
++++ b/WinQuake/menu.c
+@@ -275,6 +275,14 @@ int	m_main_cursor;
+ #define	MAIN_ITEMS	5
+ 
+ 
++// cs16q: CS 1.6 main menu from GameMenu.res (engine/gl_resmenu.c)
++extern qboolean resmenu_active;
++void ResMenu_Init (void);
++void ResMenu_Open (void);
++void ResMenu_Draw (void);
++void ResMenu_Key (int key);
++qboolean ResMenu_Loaded (void);
++
+ void M_Menu_Main_f (void)
+ {
+ 	if (key_dest != key_menu)
+@@ -285,6 +293,8 @@ void M_Menu_Main_f (void)
+ 	key_dest = key_menu;
+ 	m_state = m_main;
+ 	m_entersound = true;
++	if (ResMenu_Loaded ())	// cs16q
++		ResMenu_Open ();
+ }
+ 
+ 
+@@ -3015,6 +3025,8 @@ void M_Init (void)
+ 	Cmd_AddCommand ("menu_video", M_Menu_Video_f);
+ 	Cmd_AddCommand ("help", M_Menu_Help_f);
+ 	Cmd_AddCommand ("menu_quit", M_Menu_Quit_f);
++
++	ResMenu_Init ();	// cs16q
+ }
+ 
+ 
+@@ -3023,6 +3035,13 @@ void M_Draw (void)
+ 	if (m_state == m_none || key_dest != key_menu)
+ 		return;
+ 
++	if (resmenu_active)	// cs16q
++	{
++		scr_copyeverything = 1;
++		ResMenu_Draw ();
++		return;
++	}
++
+ 	if (!m_recursiveDraw)
+ 	{
+ 		scr_copyeverything = 1;
+@@ -3136,6 +3155,14 @@ void M_Draw (void)
+ 
+ void M_Keydown (int key)
+ {
++	if (resmenu_active)	// cs16q
++	{
++		ResMenu_Key (key);
++		if (!resmenu_active)
++			m_state = m_none;
++		return;
++	}
++
+ 	switch (m_state)
+ 	{
+ 	case m_none:

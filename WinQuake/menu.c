@@ -275,6 +275,14 @@ int	m_main_cursor;
 #define	MAIN_ITEMS	5
 
 
+// cs16q: CS 1.6 main menu from GameMenu.res (engine/gl_resmenu.c)
+extern qboolean resmenu_active;
+void ResMenu_Init (void);
+void ResMenu_Open (void);
+void ResMenu_Draw (void);
+void ResMenu_Key (int key);
+qboolean ResMenu_Loaded (void);
+
 void M_Menu_Main_f (void)
 {
 	if (key_dest != key_menu)
@@ -285,6 +293,8 @@ void M_Menu_Main_f (void)
 	key_dest = key_menu;
 	m_state = m_main;
 	m_entersound = true;
+	if (ResMenu_Loaded ())	// cs16q
+		ResMenu_Open ();
 }
 
 
@@ -3015,6 +3025,8 @@ void M_Init (void)
 	Cmd_AddCommand ("menu_video", M_Menu_Video_f);
 	Cmd_AddCommand ("help", M_Menu_Help_f);
 	Cmd_AddCommand ("menu_quit", M_Menu_Quit_f);
+
+	ResMenu_Init ();	// cs16q
 }
 
 
@@ -3022,6 +3034,13 @@ void M_Draw (void)
 {
 	if (m_state == m_none || key_dest != key_menu)
 		return;
+
+	if (resmenu_active)	// cs16q
+	{
+		scr_copyeverything = 1;
+		ResMenu_Draw ();
+		return;
+	}
 
 	if (!m_recursiveDraw)
 	{
@@ -3136,6 +3155,14 @@ void M_Draw (void)
 
 void M_Keydown (int key)
 {
+	if (resmenu_active)	// cs16q
+	{
+		ResMenu_Key (key);
+		if (!resmenu_active)
+			m_state = m_none;
+		return;
+	}
+
 	switch (m_state)
 	{
 	case m_none:

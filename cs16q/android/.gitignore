@@ -1,0 +1,9 @@
+.gradle/
+build/
+app/build/
+app/.cxx/
+local.properties
+# fetched by fetch-deps.sh
+app/jni/SDL/
+app/jni/gl4es/
+app/src/main/java/org/libsdl/

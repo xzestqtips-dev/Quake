@@ -1,0 +1,2 @@
+rootProject.name = 'cs16q'
+include ':app'

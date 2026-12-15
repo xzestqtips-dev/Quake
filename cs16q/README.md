@@ -1,0 +1,126 @@
+# cs16q
+
+GLQuake (id-Software/Quake, GPL) with an SDL3 platform layer. Base for the CS 1.6 port.
+
+Drop this folder into the root of your fork, next to `WinQuake/`. The engine files in `WinQuake/` are
+untouched except for the hooks: `git apply cs16q/patches/0001-studio-hooks.patch` then `git apply cs16q/patches/0002-hooks.patch` (from the repo root;
+adds `mod_studio`, `model_t.studio`, the `IDST` case in `Mod_LoadModel`, and `mod_studio` in `R_StoreEfrags`,
+which would otherwise `Sys_Error` on a studio entity).
+
+## What's here
+- `platform/sys_sdl.c`   system layer (sys_linux.c, 128 MB heap)
+- `platform/gl_vid_sdl.c` SDL3 window + GL context. Android: ES 2.0 context + gl4es
+- `platform/in_sdl.c`    keyboard, mouse, touch (move stick, look, FIRE/JUMP/DUCK/WPN) + `IN_DrawTouch` overlay; menus get UP/DOWN/LEFT/RIGHT/OK/BACK buttons
+- `platform/snd_sdl.c`   SDL3 audio feeding Quake's DMA mixer
+- `platform/cd_null.c`   no CD audio
+- `engine/studio.[ch]`   GoldSrc studio ("MDL", IDST v10) format, validator, accessors. No engine dependencies
+- `engine/studio_pose.c` `Studio_SetupBones`: sequence + fractional frame + blends + bone controllers -> bone matrices
+- `engine/studio_anim.[ch]` animation state machine (draw/idle/fire/reload/holster, crossfades, events). No engine dependencies
+- `engine/gl_studio.c`   `Mod_LoadStudioModel`: finds `<name>T.mdl` / `<name>NN.mdl`, uploads textures, `studio_info` command
+- `engine/bsp30.[ch]`    GoldSrc BSP30 loader/validator (zero copy, every index range-checked), PVS decode, point-in-leaf, face extents, worldspawn keys. No engine dependencies
+- `engine/wad3.[ch]`     WAD3 archive reader + miptex decoder (mips, embedded palette, `{` masked). No engine dependencies
+- `engine/kv.[ch]`       Valve KeyValues parser (.res files, language files, UTF-16 -> UTF-8). No engine dependencies
+- `engine/gl_resmenu.c`  CS 1.6 main menu from `resource/GameMenu.res` + `cstrike_english.txt` / `gameui_english.txt`
+- `tests/studio_test.c`  synthetic models + mutation fuzz under ASAN/UBSan (also run by CI)
+- `CMakeLists.txt`       desktop build (source lists live in `sources.cmake`, shared with Android)
+- `android/`             Gradle project (SDL3 + gl4es + engine -> APK); `.github/workflows/android.yml` builds it
+
+## Status
+- All engine and platform files compile as 64-bit C.
+- Linked against empty GL stubs: starts, then stops because there is no game data. Not run with a real GL
+  context or real data yet, and the Android build is not written yet.
+- Touch overlay is written but not compiled against the real WinQuake headers or seen on a device.
+
+## Build (desktop)
+    cmake -S cs16q -B build -DSDL3_DIR=<SDL3>/lib/cmake/SDL3 -DGL4ES_INCLUDE=<gl4es>/include
+    cmake --build build
+Needs a GL library to link on desktop. Run with `-basedir <folder with id1/pak0.pak>`.
+
+## Android
+`android/fetch-deps.sh` clones SDL3 (release-3.4.22) and gl4es (pinned commit) into the project; the workflow runs it,
+then `./gradlew assembleDebug`. Output: `app/build/outputs/apk/debug/app-debug.apk` (artifact `cs16q-apk`), arm64 only.
+- Put game data in the APK as `assets/gamedata/id1/pak0.pak` (later `gamedata/cstrike/...`). On launch it is copied to
+  the app's internal storage (again after each reinstall) and used as Quake's `-basedir`.
+- Errors show as a message box and in logcat (tag SDL / cs16q). Without pak0.pak you get "couldn't load gfx.wad".
+- Not run on a device yet: the first CI run is the first time the NDK build and gl4es get compiled.
+
+## Next
+1. Hook the overlay (below), run the APK: menu on screen, touch in menus
+2. Hook `R_DrawStudioModel` in (see "Drawing hooks" below) and look at a real model on screen
+3. Glue BSP30/WAD3 into the engine (`Mod_LoadBrushModel` for version 30, RGB lightmaps, textures from the `wad` key)
+3. CS rules in the progs/C game code, then the YaPB shim
+
+## Touch overlay hook (applied by 0002-hooks.patch; manual steps below only if you skip the patch)
+Add `void IN_DrawTouch (void);` near the top, and in `SCR_UpdateScreen` call `IN_DrawTouch ();` right after
+`M_Draw ();` (after the console and menu, before `V_UpdateBlend ()` / `GL_EndRendering ()`). It draws in the 2D
+projection (`vid.width` x `vid.height`) with plain GL quads, and restores texture/blend/alpha-test state.
+
+## CS menu hook (applied by 0002-hooks.patch; manual steps below only if you skip the patch)
+Put the game's files at `assets/gamedata/cstrike/resource/GameMenu.res`, `cstrike_english.txt`, `gameui_english.txt`
+(the search path must include `cstrike`). `ResMenu_Init` reads them; if `GameMenu.res` is missing Quake's menu stays.
+- top of menu.c: `extern qboolean resmenu_active; void ResMenu_Init(void), ResMenu_Open(void), ResMenu_Draw(void), ResMenu_Key(int); qboolean ResMenu_Loaded(void);`
+- `M_Init`: call `ResMenu_Init ();` at the end
+- `M_Menu_Main_f`: at the end (after it sets `key_dest` / `m_state`) add `if (ResMenu_Loaded ()) ResMenu_Open ();`
+- `M_Draw`: before the `switch (m_state)` add `if (resmenu_active) { ResMenu_Draw (); return; }`
+- `M_Keydown`: before the `switch (m_state)` add `if (resmenu_active) { ResMenu_Key (key); return; }`
+- `M_ToggleMenu_f` (ESC): when `resmenu_active` and the game is running, the Esc key reaches `ResMenu_Key`, which closes it.
+Supported in `GameMenu.res`: `label` (with `#GameUI_...` lookup, `&` mnemonics stripped), `command`, `OnlyInGame`,
+`OnlyWhenConnected`, `notsingle`, `notmulti`. Commands: `engine <cmd>`, `ResumeGame`, `Quit`/`QuitNoConfirm`, `Disconnect`.
+Not done: the `Open...Dialog` commands (they print "not implemented"); those dialogs are the other `.res` files
+(controls with `xpos/ypos/wide/tall/labelText/command`), which is the next step, plus background images and a real font.
+
+## Studio models
+- Loose files: `assets/gamedata/cstrike/models/v_ak47.mdl`, plus `v_ak47T.mdl` (textures) and `v_ak4701.mdl` (sequence
+  group 1) when the model is split. Everything is validated at load; a bad file stops with a message box naming
+  the file and the problem.
+- Console: `studio_info models/v_ak47.mdl` prints bones, textures, triangles and sequences.
+- Textures keep their own palette; index 255 is transparent when the texture has the masked flag.
+- Drawing: `R_DrawStudioModel(entity_t *e)` in `gl_studio.c`. The sequence the game wants is `e->frame`, the skin family is
+  `e->skinnum`, body 0. Playback goes through the animation state machine (below).
+  Light is one brightness from `R_LightPoint` plus a fixed directional term. Bone controllers are neutral (127), blend 0.
+- Not done: chrome textures (drawn as plain), flat-shade flag, body groups other than 0.
+
+## Animation state machine (`studio_anim.c`)
+One per entity (view model included), created on first draw. It finds the model's sequences by label: `idle1`/`idle`,
+`draw`/`deploy`/`pullout`, `shoot*`/`fire*`/`attack*` (dry-fire ones excluded), `reload`, `holster`/`putaway`/`undeploy`.
+
+States: `DRAW -> IDLE`, `IDLE` (loops), `FIRE -> IDLE`, `RELOAD -> IDLE`, `HOLSTER -> HOLSTERED` (nothing drawn),
+`CUSTOM` (any other sequence: plays once then returns to idle, or loops if the sequence loops; with no idle it holds the last frame).
+
+Inputs (what may interrupt what):
+
+| in state  | draw | fire | reload | holster |
+|-----------|------|------|--------|---------|
+| none      | yes  | no   | no     | no      |
+| draw      | yes  | wait | wait   | yes     |
+| idle      | yes  | yes  | yes    | yes     |
+| fire      | yes  | yes  | yes    | yes     |
+| reload    | yes  | no   | no     | yes     |
+| holster   | yes  | no   | no     | no      |
+| holstered | yes  | no   | no     | no      |
+| custom    | yes  | yes  | yes    | yes     |
+
+"wait" = too early: it is remembered for 0.25 s and happens when the state ends, if still fresh.
+A shot picks one of the shot sequences at random, never the same one twice in a row.
+
+How the game drives it:
+- The old way still works: when `e->frame` (QuakeC weaponframe) changes, that sequence plays as the state it belongs to.
+  It now returns to idle by itself and crossfades. `R_StudioRestart(e)` replays the current sequence (refire).
+- Or directly: `R_StudioTrigger(e, trig)` (0 draw, 1 fire, 2 reload, 3 holster) applies the table above.
+- Console: `studio_draw`, `studio_fire`, `studio_reload`, `studio_holster` (print ok / rejected / deferred), `studio_state`
+  (state, sequence, frame, which sequences were found), `studio_crossfade <scale>` (default 1, 0 = hard cuts).
+
+Crossfades blend from a snapshot of the pose at the moment of the switch, so interrupting one does not pop (0.03 s into a
+shot, 0.10-0.15 s elsewhere, none out of the first sequence or out of a holstered weapon).
+Model events are delivered once each, in order: 5004 plays the sound named in the event (`sound/<name>` on the search path),
+5001 spawns the muzzle-flash light. Other event numbers are ignored.
+The test file builds a six-sequence synthetic model and covers classification, the rules, deferral, events, shot variation,
+restart, crossfade, and clock jumps; every fuzzed model also gets a random run through the machine.
+
+## Drawing hooks (applied by 0002-hooks.patch; manual steps below only if you skip the patch)
+`R_DrawStudioModel` is declared in `gl_studio.c`; add `void R_DrawStudioModel (entity_t *e);` near the top of `gl_rmain.c`, then:
+- `R_DrawEntitiesOnList`: in the loop's `switch (currententity->model->type)` add
+  `case mod_studio: R_DrawStudioModel (currententity); break;`
+- `R_DrawViewModel`: replace `R_DrawAliasModel (currententity);` (the call between the two `glDepthRange` lines) with
+  `if (currententity->model->type == mod_studio) R_DrawStudioModel (currententity); else R_DrawAliasModel (currententity);`
+Syntax-checked against id-Software/Quake WinQuake headers + gl4es + SDL3 headers (all engine and platform files, plus the patched gl_screen/gl_rmain/menu/gl_model). Not linked or run yet.
