@@ -161,6 +161,97 @@ int Wpn_Give(wpn_player_t *p, int id)
 	return 1;
 }
 
+int Wpn_Slot(int id)
+{
+	switch (id)
+	{
+	case WPN_KNIFE:
+		return 3;
+	case WPN_P228: case WPN_ELITE: case WPN_FIVESEVEN: case WPN_USP: case WPN_GLOCK18: case WPN_DEAGLE:
+		return 2;
+	default:
+		return Wpn_Def(id) ? 1 : 0;
+	}
+}
+
+int Wpn_InSlot(const wpn_player_t *p, int slot)
+{
+	int id;
+	for (id = 1; id < WPN_MAXID; id++)
+		if (p->has[id] && Wpn_Slot(id) == slot)
+			return id;
+	return 0;
+}
+
+int Wpn_Select(wpn_player_t *p, int id, float now);
+
+int Wpn_Drop(wpn_player_t *p, int id, float now, int *clip, int *ammo)
+{
+	const wpn_def_t *w = Wpn_Def(id);
+	int other, shared = 0;
+
+	if (!w || id == WPN_KNIFE || !p->has[id])
+		return 0;
+	for (other = 1; other < WPN_MAXID; other++)
+	{
+		const wpn_def_t *o = Wpn_Def(other);
+		if (other != id && o && p->has[other] && o->ammotype == w->ammotype)
+			shared = 1;
+	}
+	*clip = p->clip[id];
+	*ammo = 0;
+	if (w->ammotype && !shared)
+	{
+		*ammo = p->ammo[w->ammotype];
+		p->ammo[w->ammotype] = 0;
+	}
+	p->has[id] = 0;
+	p->clip[id] = 0;
+	p->mode[id] = 0;                    /* silencer / burst state does not travel with the dropped weapon */
+	if (p->weapon == id)
+	{
+		p->shell = 0;                   /* a shotgun reload in progress ends */
+		p->shellnext = 0;
+		int next = Wpn_InSlot(p, 1);
+		if (!next) next = Wpn_InSlot(p, 2);
+		if (!next) next = Wpn_InSlot(p, 3);
+		p->weapon = 0;
+		p->reloaddone = 0;
+		p->scoped = 0;
+		p->shotsfired = 0;
+		p->accuracy = 0;
+		if (next)
+		{
+			p->weapon = next;
+			p->nextattack = now + Wpn_Def(next)->drawtime;
+		}
+	}
+	return 1;
+}
+
+int Wpn_Pickup(wpn_player_t *p, int id, int clip, int ammo)
+{
+	const wpn_def_t *w = Wpn_Def(id);
+	int slot = Wpn_Slot(id);
+
+	if (!w || !slot || id == WPN_KNIFE || p->has[id] || Wpn_InSlot(p, slot))
+		return 0;
+	if (clip < 0) clip = 0;
+	if (clip > w->clipsize) clip = w->clipsize;
+	if (ammo < 0) ammo = 0;
+	p->has[id] = 1;
+	p->clip[id] = clip;
+	if (w->ammotype)
+	{
+		p->ammo[w->ammotype] += ammo;
+		if (p->ammo[w->ammotype] > w->maxammo)
+			p->ammo[w->ammotype] = w->maxammo;
+	}
+	if (!p->weapon)
+		p->weapon = id;
+	return 1;
+}
+
 int Wpn_Select(wpn_player_t *p, int id, float now)
 {
 	const wpn_def_t *w = Wpn_Def(id);
@@ -547,4 +638,15 @@ float Wpn_Penetrate(const wpn_def_t *w, float power, float thickness, int materi
 	if (thickness > limit)
 		return 0;
 	return power * (1.0f - 0.25f * (float)w->penetration * 0.5f - thickness / (limit * 4.0f));
+}
+
+float Wpn_PenetrateMat(const wpn_def_t *w, float power, float thickness, float powscale, float dmgmod)
+{
+	float limit;
+	if (w->penetration <= 0 || w->ammotype <= 0 || w->ammotype >= AMMO_MAXTYPES)
+		return 0;
+	limit = ammoinfo[w->ammotype].power * powscale;
+	if (thickness > limit)
+		return 0;
+	return power * dmgmod;
 }

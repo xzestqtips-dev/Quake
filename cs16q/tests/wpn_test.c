@@ -4,6 +4,7 @@
 #include <math.h>
 #include <string.h>
 #include "wpn_cs.h"
+#include "material_cs.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -475,6 +476,95 @@ static void fuzz(long steps)
 	}
 }
 
+static void test_drop_pickup(void)
+{
+	wpn_player_t p, q;
+	int clip, ammo;
+
+	Wpn_Reset(&p);
+	Wpn_Give(&p, WPN_KNIFE);
+	Wpn_Give(&p, WPN_USP);
+	Wpn_Give(&p, WPN_AK47);
+	Wpn_Select(&p, WPN_AK47, 0.0f);
+	p.clip[WPN_AK47] = 12;
+	CHECK(Wpn_Slot(WPN_AK47) == 1 && Wpn_Slot(WPN_USP) == 2 && Wpn_Slot(WPN_KNIFE) == 3);
+	CHECK(Wpn_Drop(&p, WPN_KNIFE, 1.0f, &clip, &ammo) == 0);        /* knife is not droppable */
+	CHECK(Wpn_Drop(&p, WPN_AWP, 1.0f, &clip, &ammo) == 0);          /* not carried */
+	CHECK(Wpn_Drop(&p, WPN_AK47, 1.0f, &clip, &ammo) == 1);
+	CHECK(clip == 12 && ammo == 90 && p.ammo[AMMO_762NATO] == 0);
+	CHECK(!p.has[WPN_AK47] && p.weapon == WPN_USP);                 /* falls back to the pistol */
+	CHECK(p.nextattack > 1.0f);                                     /* draw delay */
+	CHECK(Wpn_Drop(&p, WPN_USP, 2.0f, &clip, &ammo) == 1 && p.weapon == WPN_KNIFE);
+
+	Wpn_Reset(&q);
+	Wpn_Give(&q, WPN_KNIFE);
+	Wpn_Give(&q, WPN_USP);
+	CHECK(Wpn_Pickup(&q, WPN_USP, 5, 10) == 0);                      /* slot taken */
+	CHECK(Wpn_Pickup(&q, WPN_AK47, 12, 90) == 1);
+	CHECK(q.has[WPN_AK47] && q.clip[WPN_AK47] == 12 && q.ammo[AMMO_762NATO] == 90);
+	CHECK(Wpn_Pickup(&q, WPN_M4A1, 30, 90) == 0);                    /* second primary refused */
+	CHECK(Wpn_Pickup(&q, 2, 1, 1) == 0);                             /* unknown id */
+
+	/* drop during a shell reload and with a silencer: no stale state */
+	Wpn_Reset(&p);
+	Wpn_Give(&p, WPN_M3);
+	p.shell = 2; p.shellnext = 5.0f;
+	CHECK(Wpn_Drop(&p, WPN_M3, 1.0f, &clip, &ammo) == 1 && p.shell == 0 && p.shellnext == 0);
+	Wpn_Give(&p, WPN_USP);
+	p.mode[WPN_USP] = WPN_MODE_SILENCED;
+	CHECK(Wpn_Drop(&p, WPN_USP, 1.0f, &clip, &ammo) == 1 && p.mode[WPN_USP] == 0);
+
+	/* shared ammo type stays with the player */
+	Wpn_Reset(&p);
+	Wpn_Give(&p, WPN_USP);
+	Wpn_Give(&p, WPN_UMP45);
+	CHECK(Wpn_Drop(&p, WPN_UMP45, 1.0f, &clip, &ammo) == 1 && ammo == 0 && p.ammo[AMMO_45ACP] > 0);
+
+	/* clip and reserve are clamped */
+	Wpn_Reset(&q);
+	CHECK(Wpn_Pickup(&q, WPN_AK47, 999, 9999) == 1);
+	CHECK(q.clip[WPN_AK47] == Wpn_Def(WPN_AK47)->clipsize && q.ammo[AMMO_762NATO] == Wpn_Def(WPN_AK47)->maxammo);
+	CHECK(q.weapon == WPN_AK47);                                     /* nothing was held, so it is selected */
+}
+
+static void test_materials(void)
+{
+	const wpn_def_t *ak = Wpn_Def(WPN_AK47), *awp = Wpn_Def(WPN_AWP), *usp = Wpn_Def(WPN_USP), *m3 = Wpn_Def(WPN_M3);
+	float ps, dm;
+
+	Mat_Clear();
+	CHECK(Mat_Find("metal2") == MAT_METAL && Mat_Find("plain") == MAT_CONCRETE);      /* keyword fallback */
+	CHECK(Mat_Load("// c\nM  METAL1_1\r\nw crate01\n  T\tTILE_X\nbad\nQ\n9 NUM\n") == 3);
+	CHECK(Mat_Count() == 3);
+	CHECK(Mat_Find("METAL1_1") == MAT_METAL && Mat_Find("metal1_1") == MAT_METAL);
+	CHECK(Mat_Find("+0metal1_1") == MAT_METAL && Mat_Find("{crate01") == MAT_WOOD && Mat_Find("-1TILE_X") == MAT_TILE);
+	CHECK(Mat_Find("metal_other") == MAT_CONCRETE);                                   /* file loaded: unlisted = concrete */
+	CHECK(Mat_Find(NULL) == MAT_CONCRETE && Mat_Find("") == MAT_CONCRETE);
+	Mat_Load("D METAL1_1\n");
+	CHECK(Mat_Find("metal1_1") == MAT_DIRT);                                          /* later line wins */
+	Mat_Clear();
+
+	Mat_Params(MAT_WOOD, &ps, &dm);
+	NEAR(ps, 1.0f, 1e-6); NEAR(dm, 0.6f, 1e-6);
+	Mat_Params(MAT_METAL, &ps, &dm);
+	NEAR(ps, 0.15f, 1e-6); NEAR(dm, 0.2f, 1e-6);
+	Mat_Params(0, &ps, &dm);
+	NEAR(ps, 1.0f, 1e-6); NEAR(dm, 0.5f, 1e-6);                                       /* unknown material: stock default */
+
+	/* thickness limit = ammo power * material scale; AK 7.62 power 39 */
+	Mat_Params(MAT_WOOD, &ps, &dm);
+	CHECK(Wpn_PenetrateMat(ak, 1.0f, 30.0f, ps, dm) > 0);
+	CHECK(Wpn_PenetrateMat(ak, 1.0f, 40.0f, ps, dm) == 0);
+	Mat_Params(MAT_METAL, &ps, &dm);
+	CHECK(Wpn_PenetrateMat(ak, 1.0f, 5.0f, ps, dm) > 0);
+	CHECK(Wpn_PenetrateMat(ak, 1.0f, 7.0f, ps, dm) == 0);                             /* 39 * 0.15 = 5.85 */
+	CHECK(Wpn_PenetrateMat(awp, 1.0f, 6.5f, ps, dm) > 0);                             /* 45 * 0.15 = 6.75 */
+	Mat_Params(MAT_CONCRETE, &ps, &dm);
+	CHECK(Wpn_PenetrateMat(usp, 1.0f, 5.0f, ps, dm) == 0);                            /* .45 ACP: 15 * 0.25 */
+	CHECK(Wpn_PenetrateMat(m3, 1.0f, 1.0f, ps, dm) == 0);                             /* shotgun never */
+	NEAR(Wpn_PenetrateMat(awp, 0.8f, 5.0f, ps, dm), 0.4f, 1e-5);                       /* power carries and halves */
+}
+
 int main(int argc, char **argv)
 {
 	long steps = argc > 1 ? atol(argv[1]) : 300000;
@@ -494,6 +584,8 @@ int main(int argc, char **argv)
 	test_damage();
 	test_penetration();
 	test_rng();
+	test_drop_pickup();
+	test_materials();
 	fuzz(steps);
 	printf(fails ? "wpn_test: %d FAILED\n" : "wpn_test: all passed\n", fails);
 	return fails ? 1 : 0;

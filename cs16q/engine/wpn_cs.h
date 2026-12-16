@@ -179,6 +179,17 @@ int   Wpn_BurstShot(wpn_player_t *p, const wpn_input_t *in, float now, unsigned 
 int   Wpn_IsShotgun(const wpn_def_t *w);
 /* shell reload times in seconds: start, per shell, finish. 0 for weapons that do not reload that way. */
 void  Wpn_ShellTimes(int id, float *start, float *insert, float *end);
+/* slots: 1 primary, 2 pistol, 3 knife, 0 unknown. Only one weapon per slot can be carried by pickup. */
+int   Wpn_Slot(int id);
+/* removes a carried weapon (not the knife). Returns 1 and fills *clip, *ammo (the reserve that goes with it:
+ * the whole reserve of its ammo type unless another carried weapon uses that type) on success. If it was the
+ * current weapon, the best remaining one (primary, pistol, knife) is selected with a draw delay. */
+int   Wpn_Drop(wpn_player_t *p, int id, float now, int *clip, int *ammo);
+/* adds a dropped weapon with the clip and reserve it carried. Refused (0) if the slot is taken or id is unknown.
+ * Reserve is added up to the weapon's maxammo. Does not switch to it unless nothing is held. */
+int   Wpn_Pickup(wpn_player_t *p, int id, int clip, int ammo);
+/* the id of the weapon the player carries in `slot`, 0 if none */
+int   Wpn_InSlot(const wpn_player_t *p, int slot);
 
 /* movement speed limit for the current weapon, for pm.clientmaxspeed (0 = none) */
 float Wpn_MaxSpeed(const wpn_player_t *p);
@@ -195,5 +206,9 @@ void  Wpn_ArmorDamage(float damage, float armorratio, float armor, int protects,
 
 /* wall penetration: given a bullet that hit a wall of `thickness` units, returns the remaining power factor (0 = stopped). */
 float Wpn_Penetrate(const wpn_def_t *w, float power, float thickness, int material_is_thin);
+
+/* material-aware penetration: `powscale` and `dmgmod` come from Mat_Params(). The wall can be crossed if it is not thicker than
+ * the ammo's penetration power times powscale. Returns the new power factor (power * dmgmod), 0 if stopped. */
+float Wpn_PenetrateMat(const wpn_def_t *w, float power, float thickness, float powscale, float dmgmod);
 
 #endif

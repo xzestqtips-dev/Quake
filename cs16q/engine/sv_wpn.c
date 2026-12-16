@@ -27,12 +27,23 @@
  * and Quake's own armor is switched off around the call.
  *
  * Cvar cs_wpn 0 returns the player to the progs' weapons.
- * Commands: cs_give <weapon>, cs_use <weapon>, cs_reload, cs_scope (secondary attack: zoom / silencer / burst), cs_weapons
+ * Penetration: the surface a bullet hits is found by walking the world's BSP nodes along the ray (the same walk as the
+ * light point lookup), its texture name goes through material_cs.c (sound/materials.txt), and the material sets how thick
+ * a wall the bullet can cross and how much damage it keeps. Brush entities (doors) have no lookup yet and count as concrete.
+ *
+ * Dropped weapons: plain MOVETYPE_TOSS edicts with models/w_<weapon>.mdl (if the file exists), kept in a small table
+ * here. The progs never see them (no touch function); pickup is a distance check per player per frame, so it works
+ * with any progs. One weapon per slot (primary / pistol): walk over a weapon to take it when the slot is free,
+ * cs_pickup to swap with the nearest one. A dead player drops primary and pistol.
+ *
+ * Commands: cs_give <weapon>, cs_use <weapon>, cs_reload, cs_scope (secondary attack: zoom / silencer / burst), cs_weapons,
+ * cs_drop [weapon], cs_pickup
  */
 #include "quakedef.h"
 #include "pm_cs.h"
 #include "wpn_cs.h"
 #include "studio.h"
+#include "material_cs.h"
 
 cvar_t	cs_wpn = {"cs_wpn", "1"};
 cvar_t	cs_wpnsound = {"cs_wpnsound", "1"};
@@ -120,6 +131,26 @@ static const wsnd_t	firesounds[] =
 	{WPN_KNIFE,		{"knife_slash1",	"knife_slash2"}},
 	{WPN_P90,		{"p90-1",			NULL}}
 };
+#define CSCHAN_ITEM		3
+#define CSATTN_NORM		1
+
+#define MAX_CSDROPS		32
+#define CSDROP_OWNERLOCK 1.0f		// seconds before the thrower can take it back
+#define CSDROP_RADIUS		36.0f		// walk-over pickup distance (horizontal)
+#define CSDROP_SWAPRADIUS	72.0f		// cs_pickup reach
+
+typedef struct
+{
+	edict_t	*ent;				// NULL = unused entry
+	int		weapon, clip, ammo;
+	int		owner;				// client number of the thrower, -1 none
+	float	locktime;			// server time until which the owner may not pick it up
+	float	born;
+} csdrop_t;
+
+static csdrop_t	drops[MAX_CSDROPS];
+static char		*wmodel[WPN_MAXID];		// precached world model names, NULL = none
+static char		*pickupsound;			// precached sound name, NULL = none
 
 static const char *SV_CSViewModelFile (const wpn_def_t *w)
 {
@@ -127,6 +158,33 @@ static const char *SV_CSViewModelFile (const wpn_def_t *w)
 	if (w->id == WPN_MP5N)
 		return "mp5";
 	return w->name + 7;
+}
+
+static char *SV_CSPrecacheFile (const char *name, int sound)
+{
+	FILE	*f;
+	char	**table = sound ? sv.sound_precache : sv.model_precache;
+	int		max = sound ? MAX_SOUNDS : MAX_MODELS;
+	int		slot;
+	char	*copy;
+	char	path[96];
+
+	sprintf (path, sound ? "sound/%s" : "%s", name);
+	COM_FOpenFile (path, &f);
+	if (!f)
+		return NULL;
+	fclose (f);
+	for (slot = 0; slot < max && table[slot]; slot++)
+		if (!strcmp (table[slot], name))
+			return table[slot];
+	if (slot >= max)
+		return NULL;
+	copy = Hunk_AllocName (strlen (name) + 1, "wpnfile");
+	strcpy (copy, name);
+	table[slot] = copy;
+	if (!sound)
+		sv.models[slot] = Mod_ForName (copy, true);
+	return copy;
 }
 
 /*
@@ -335,8 +393,33 @@ void SV_CSPrecache (void)
 	nsteps = 0;
 	for (id = 0; id < MAX_SCOREBOARD; id++)
 		slots[id].zoomkey = 0;		// the client clears its zoom on a new map
+	memset (wmodel, 0, sizeof(wmodel));
+	memset (drops, 0, sizeof(drops));		// the edicts went with the old level
+	pickupsound = NULL;
+	Mat_Clear ();
 	if (!cs_wpn.value)
 		return;
+	{
+		char	*txt = (char *)COM_LoadTempFile ("sound/materials.txt");
+
+		if (txt)
+			Con_DPrintf ("materials.txt: %d textures\n", Mat_Load (txt));
+	}
+	pickupsound = SV_CSPrecacheFile ("items/gunpickup2.wav", 1);
+	for (id = 1; id < WPN_MAXID; id++)
+	{
+		w = Wpn_Def (id);
+		if (!w || id == WPN_KNIFE)
+			continue;
+		// cstrike/models/w_<weapon>.mdl, or cstrike/models/mdl/w_<weapon>.mdl
+		sprintf (name, "models/w_%s.mdl", SV_CSViewModelFile (w));
+		wmodel[id] = SV_CSPrecacheFile (name, 0);
+		if (!wmodel[id])
+		{
+			sprintf (name, "models/mdl/w_%s.mdl", SV_CSViewModelFile (w));
+			wmodel[id] = SV_CSPrecacheFile (name, 0);
+		}
+	}
 	for (id = 1; id < WPN_MAXID; id++)
 	{
 		w = Wpn_Def (id);
@@ -654,13 +737,77 @@ static void SV_CSDecalEffect (vec3_t pos, vec3_t normal)
 
 /*
 ==================
+Surface under a ray: walks the world nodes like R_RecursiveLightPoint and returns the first face the ray crosses.
+==================
+*/
+static msurface_t *SV_CSSurfaceAt (mnode_t *node, vec3_t start, vec3_t end)
+{
+	float		front, back, frac;
+	int			side, i, s, t, ds, dt;
+	mplane_t	*plane;
+	vec3_t		mid;
+	msurface_t	*surf, *r;
+	mtexinfo_t	*tex;
+
+	if (node->contents < 0)
+		return NULL;
+	plane = node->plane;
+	front = DotProduct (start, plane->normal) - plane->dist;
+	back = DotProduct (end, plane->normal) - plane->dist;
+	side = front < 0;
+	if ((back < 0) == side)
+		return SV_CSSurfaceAt (node->children[side], start, end);
+	frac = front / (front - back);
+	mid[0] = start[0] + (end[0] - start[0]) * frac;
+	mid[1] = start[1] + (end[1] - start[1]) * frac;
+	mid[2] = start[2] + (end[2] - start[2]) * frac;
+
+	r = SV_CSSurfaceAt (node->children[side], start, mid);
+	if (r)
+		return r;
+
+	surf = sv.worldmodel->surfaces + node->firstsurface;
+	for (i = 0; i < node->numsurfaces; i++, surf++)
+	{
+		tex = surf->texinfo;
+		s = DotProduct (mid, tex->vecs[0]) + tex->vecs[0][3];
+		t = DotProduct (mid, tex->vecs[1]) + tex->vecs[1][3];
+		if (s < surf->texturemins[0] || t < surf->texturemins[1])
+			continue;
+		ds = s - surf->texturemins[0];
+		dt = t - surf->texturemins[1];
+		if (ds > surf->extents[0] || dt > surf->extents[1])
+			continue;
+		return surf;
+	}
+	return SV_CSSurfaceAt (node->children[!side], mid, end);
+}
+
+// material at the point where a bullet hit the world: the ray runs a little past the hit so it crosses the face
+static char SV_CSMaterialAt (vec3_t from, vec3_t hit, vec3_t dir)
+{
+	vec3_t		end;
+	msurface_t	*surf;
+
+	if (!sv.worldmodel || !sv.worldmodel->nodes)
+		return MAT_CONCRETE;
+	VectorMA (hit, 2.0f, dir, end);
+	surf = SV_CSSurfaceAt (sv.worldmodel->nodes, from, end);
+	if (!surf || !surf->texinfo || !surf->texinfo->texture)
+		return MAT_CONCRETE;
+	return Mat_Find (surf->texinfo->texture->name);
+}
+
+/*
+==================
 One bullet: trace, damage what it hits, and for walls try to pass through (up to 4 walls).
 ==================
 */
 static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, vec3_t dir, float dmgscale)
 {
-	float	power = 1.0f, travelled = 0, left;
+	float	power = 1.0f, travelled = 0, left, powscale, dmgmod;
 	int		walls, step;
+	char	mat;
 	vec3_t	org, end, p;
 	trace_t	tr;
 
@@ -685,8 +832,9 @@ static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, ve
 		SV_CSGunshotEffect (tr.endpos);
 		if (tr.ent == sv.edicts)
 			SV_CSDecalEffect (tr.endpos, tr.plane.normal);		// bullet hole in the world
-		if (w->penetration <= 0)
-			break;
+		if (w->penetration <= 0 || walls >= w->penetration)
+			break;					// the weapon's wall count is used up
+		mat = (tr.ent == sv.edicts) ? SV_CSMaterialAt (org, tr.endpos, dir) : MAT_CONCRETE;
 		// find where the wall ends along the line
 		for (step = 1; step <= 64; step++)
 		{
@@ -696,7 +844,8 @@ static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, ve
 		}
 		if (step > 64)
 			break;
-		power = Wpn_Penetrate (w, power, (float)step, 0);
+		Mat_Params (mat, &powscale, &dmgmod);
+		power = Wpn_PenetrateMat (w, power, (float)step, powscale, dmgmod);
 		if (power <= 0.05f)
 			break;
 		travelled += (float)step;
@@ -748,6 +897,175 @@ static void SV_CSDispatchEvent (edict_t *ent, wslot_t *s)
 	}
 }
 
+/*
+==================
+Dropped weapons
+==================
+*/
+static void SV_CSTell (int clientnum, char *text)
+{
+	client_t	*old = host_client;
+
+	host_client = svs.clients + clientnum;
+	SV_ClientPrintf ("%s", text);
+	host_client = old;
+}
+
+static void SV_CSRemoveDrop (csdrop_t *d)
+{
+	if (d->ent && !d->ent->free)
+		ED_Free (d->ent);
+	d->ent = NULL;
+}
+
+static csdrop_t *SV_CSNewDrop (void)
+{
+	int		i, oldest = 0;
+
+	for (i = 0; i < MAX_CSDROPS; i++)
+	{
+		if (drops[i].ent && drops[i].ent->free)
+			drops[i].ent = NULL;		// removed by someone else
+		if (!drops[i].ent)
+			return &drops[i];
+		if (drops[i].born < drops[oldest].born)
+			oldest = i;
+	}
+	SV_CSRemoveDrop (&drops[oldest]);	// full: the oldest one goes
+	return &drops[oldest];
+}
+
+/*
+Spawns a weapon in the world at `org` with `vel`. Returns 0 if it could not (no edict room or unknown weapon).
+*/
+static int SV_CSSpawnDrop (int id, int clip, int ammo, int owner, vec3_t org, vec3_t vel)
+{
+	csdrop_t	*d;
+	edict_t		*e;
+	long		off;
+
+	if (!Wpn_Def (id) || sv.num_edicts >= MAX_EDICTS - 8)
+		return 0;
+	d = SV_CSNewDrop ();
+	e = ED_Alloc ();
+	e->v.movetype = MOVETYPE_TOSS;
+	e->v.solid = SOLID_NOT;
+	VectorCopy (org, e->v.origin);
+	VectorCopy (vel, e->v.velocity);
+	e->v.avelocity[1] = 240;
+	if (wmodel[id])
+	{
+		off = (long)(wmodel[id] - pr_strings);
+		if (off > 0 && off <= 0x7fffffff)
+		{
+			e->v.model = (int)off;
+			e->v.modelindex = SV_ModelIndex (wmodel[id]);
+		}
+	}
+	VectorSet (e->v.mins, -16, -16, 0);
+	VectorSet (e->v.maxs, 16, 16, 8);
+	SV_LinkEdict (e, false);
+
+	d->ent = e;
+	d->weapon = id;
+	d->clip = clip;
+	d->ammo = ammo;
+	d->owner = owner;
+	d->locktime = (float)sv.time + (owner >= 0 ? CSDROP_OWNERLOCK : 0);
+	d->born = (float)sv.time;
+	return 1;
+}
+
+/*
+Takes weapon `id` out of the player's hands and throws it forward. Returns 1 if something was dropped.
+*/
+static int SV_CSThrow (edict_t *ent, int clientnum, wslot_t *s, int id, float speed)
+{
+	int			clip, ammo;
+	vec3_t		fwd, right, up, eye, end, vel;
+	trace_t		tr;
+
+	if (!Wpn_Drop (&s->p, id, (float)sv.time, &clip, &ammo))
+		return 0;
+	AngleVectors (ent->v.v_angle, fwd, right, up);
+	VectorAdd (ent->v.origin, ent->v.view_ofs, eye);
+	VectorMA (eye, 24, fwd, end);
+	tr = SV_Move (eye, vec3_origin, vec3_origin, end, MOVE_NOMONSTERS, ent);	// do not start inside a wall
+	VectorScale (fwd, speed, vel);
+	VectorAdd (vel, ent->v.velocity, vel);
+	vel[2] += 80;
+	if (!SV_CSSpawnDrop (id, clip, ammo, clientnum, tr.endpos, vel))
+	{
+		Wpn_Pickup (&s->p, id, clip, ammo);		// no room in the world: keep it
+		return 0;
+	}
+	s->reloading = 0;
+	return 1;
+}
+
+static void SV_CSDropOnDeath (edict_t *ent, int clientnum, wslot_t *s)
+{
+	int		id, n, clip, ammo;
+	vec3_t	vel;
+
+	for (n = 1; n <= 2; n++)				// primary, then pistol
+	{
+		id = Wpn_InSlot (&s->p, n);
+		if (!id)
+			continue;
+		vel[0] = Wpn_RandSigned (&s->seed) * 60;
+		vel[1] = Wpn_RandSigned (&s->seed) * 60;
+		vel[2] = 120;
+		Wpn_Drop (&s->p, id, (float)sv.time, &clip, &ammo);
+		SV_CSSpawnDrop (id, clip, ammo, -1, ent->v.origin, vel);
+	}
+}
+
+static void SV_CSTakeDrop (edict_t *ent, int clientnum, wslot_t *s, csdrop_t *d)
+{
+	char	text[64];
+
+	if (!Wpn_Pickup (&s->p, d->weapon, d->clip, d->ammo))
+		return;
+	sprintf (text, "You got the %s\n", Wpn_Def (d->weapon)->name + 7);
+	SV_CSTell (clientnum, text);
+	if (pickupsound)
+		SV_StartSound (ent, CSCHAN_ITEM, pickupsound, 255, CSATTN_NORM);
+	SV_CSRemoveDrop (d);
+}
+
+/*
+Walk-over pickup: only into a free slot.
+*/
+static void SV_CSPickupScan (edict_t *ent, int clientnum, wslot_t *s)
+{
+	int		i;
+	float	dx, dy, dz;
+	csdrop_t	*d;
+
+	for (i = 0; i < MAX_CSDROPS; i++)
+	{
+		d = &drops[i];
+		if (!d->ent)
+			continue;
+		if (d->ent->free)
+		{
+			d->ent = NULL;
+			continue;
+		}
+		if (d->owner == clientnum && (float)sv.time < d->locktime)
+			continue;
+		dx = d->ent->v.origin[0] - ent->v.origin[0];
+		dy = d->ent->v.origin[1] - ent->v.origin[1];
+		dz = d->ent->v.origin[2] - ent->v.origin[2];
+		if (dx * dx + dy * dy > CSDROP_RADIUS * CSDROP_RADIUS || dz > 40 || dz < -64)
+			continue;
+		if (Wpn_InSlot (&s->p, Wpn_Slot (d->weapon)))
+			continue;			// slot taken: use cs_pickup to swap
+		SV_CSTakeDrop (ent, clientnum, s, d);
+	}
+}
+
 static void SV_CSInitLoadout (edict_t *ent, wslot_t *s)
 {
 	unsigned int seed = s->seed;
@@ -782,6 +1100,8 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
 
 	if (ent->v.health <= 0)
 	{
+		if (s->init && !s->dead)
+			SV_CSDropOnDeath (ent, clientnum, s);
 		s->dead = 1;
 		return;			// dead players: the progs handle respawn
 	}
@@ -827,6 +1147,8 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
 		SV_CSFireShot (ent, s, w, &shot);
 	else if (Wpn_PrimaryAttack (&s->p, &in, now, &s->seed, &shot))
 		SV_CSFireShot (ent, s, w, &shot);
+
+	SV_CSPickupScan (ent, clientnum, s);
 
 	if (s->lastweapon != s->p.weapon)
 	{
@@ -999,6 +1321,90 @@ static void CS_Scope_f (void)
 	}
 }
 
+
+static void CS_Drop_f (void)
+{
+	wslot_t	*s = SV_CSCmdSlot ();
+	edict_t	*ent;
+	int		id;
+
+	if (!s)
+		return;
+	ent = host_client->edict;
+	if (ent->v.health <= 0)
+		return;
+	id = Cmd_Argc () > 1 ? SV_CSWeaponFromArg (Cmd_Argv (1)) : s->p.weapon;
+	if (id == WPN_KNIFE || !id)
+	{
+		SV_ClientPrintf ("You cannot drop that\n");
+		return;
+	}
+	if (!s->p.has[id])
+	{
+		SV_ClientPrintf ("cs_drop: you do not have that weapon\n");
+		return;
+	}
+	SV_CSThrow (ent, host_client - svs.clients, s, id, 220);
+}
+
+/*
+cs_pickup: take the nearest dropped weapon in reach; if the slot is taken, the carried weapon in it is thrown first.
+*/
+static void CS_Pickup_f (void)
+{
+	wslot_t	*s = SV_CSCmdSlot ();
+	edict_t	*ent;
+	csdrop_t	*d, *best = NULL;
+	float	dx, dy, dz, dist, bestdist = 1e9f;
+	int		i, n, cur, clip, ammo, cn;
+
+	if (!s)
+		return;
+	ent = host_client->edict;
+	cn = host_client - svs.clients;
+	if (ent->v.health <= 0)
+		return;
+	for (i = 0; i < MAX_CSDROPS; i++)
+	{
+		d = &drops[i];
+		if (!d->ent || d->ent->free)
+			continue;
+		dx = d->ent->v.origin[0] - ent->v.origin[0];
+		dy = d->ent->v.origin[1] - ent->v.origin[1];
+		dz = d->ent->v.origin[2] - ent->v.origin[2];
+		if (dz > 48 || dz < -72)
+			continue;
+		dist = dx * dx + dy * dy;
+		if (dist > CSDROP_SWAPRADIUS * CSDROP_SWAPRADIUS || dist >= bestdist)
+			continue;
+		best = d;
+		bestdist = dist;
+	}
+	if (!best)
+		return;
+	cur = Wpn_InSlot (&s->p, Wpn_Slot (best->weapon));
+	if (!cur)
+	{
+		SV_CSTakeDrop (ent, cn, s, best);
+		return;
+	}
+	// swap: throw what is in the slot (to where it can be seen), take the other
+	n = best->weapon;
+	clip = best->clip;
+	ammo = best->ammo;
+	SV_CSRemoveDrop (best);
+	SV_CSThrow (ent, cn, s, cur, 120);
+	if (!Wpn_Pickup (&s->p, n, clip, ammo))
+	{
+		SV_CSSpawnDrop (n, clip, ammo, -1, ent->v.origin, vec3_origin);	// should not happen; do not lose it
+		return;
+	}
+	SV_CSTell (cn, "You got the weapon\n");
+	if (pickupsound)
+		SV_StartSound (ent, CSCHAN_ITEM, pickupsound, 255, CSATTN_NORM);
+	Wpn_Select (&s->p, n, (float)sv.time);
+}
+
 static void CS_Weapons_f (void)
 {
 	int				id;
@@ -1022,4 +1428,6 @@ void SV_CSWeaponInit (void)
 	Cmd_AddCommand ("cs_reload", CS_Reload_f);
 	Cmd_AddCommand ("cs_scope", CS_Scope_f);
 	Cmd_AddCommand ("cs_weapons", CS_Weapons_f);
+	Cmd_AddCommand ("cs_drop", CS_Drop_f);
+	Cmd_AddCommand ("cs_pickup", CS_Pickup_f);
 }

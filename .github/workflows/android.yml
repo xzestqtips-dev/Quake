@@ -37,7 +37,7 @@ jobs:
       - name: CS weapon logic tests
         run: |
           gcc -std=gnu89 -g -O1 -fsanitize=address,undefined \
-            -Ics16q/engine cs16q/engine/wpn_cs.c cs16q/tests/wpn_test.c -lm -o wpn_test
+            -Ics16q/engine cs16q/engine/wpn_cs.c cs16q/engine/material_cs.c cs16q/tests/wpn_test.c -lm -o wpn_test
           ./wpn_test
 
       - name: CS hull tests (real world.c against a fake BSP)
