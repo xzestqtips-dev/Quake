@@ -25,34 +25,66 @@ static int label_has (const char *label, const char *word)
 	return 0;
 }
 
+/* labels are not guaranteed to be terminated: copy, terminate */
+static void seq_label (const studio_t *s, int i, char l[33])
+{
+	memcpy (l, Studio_Seq (s, i)->label, 32);
+	l[32] = 0;
+}
+
+/* sequences that belong to the set being built: "unsil" ones only (want 1) or all the others (want 0) */
+static int usable (const studio_t *s, int i, int want_unsil)
+{
+	char l[33];
+	seq_label (s, i, l);
+	return label_has (l, "unsil") == want_unsil;
+}
+
 /* first sequence whose label is exactly one of names (in order), else starts with one of them */
-static int find_seq (const studio_t *s, const char *const *names)
+static int find_seq (const studio_t *s, const char *const *names, int want_unsil)
 {
 	int n = STUDIO_HDR (s)->numseq, i, k;
+	char l[33];
 	for (k = 0; names[k]; k++)
 		for (i = 0; i < n; i++)
-			if (label_is (Studio_Seq (s, i)->label, names[k], 0))
+		{
+			seq_label (s, i, l);
+			if (label_is (l, names[k], 0) && usable (s, i, want_unsil))
 				return i;
+		}
 	for (k = 0; names[k]; k++)
 		for (i = 0; i < n; i++)
-			if (label_is (Studio_Seq (s, i)->label, names[k], 1))
+		{
+			seq_label (s, i, l);
+			if (label_is (l, names[k], 1) && usable (s, i, want_unsil))
 				return i;
+		}
 	return -1;
 }
 
-void Studio_AnimClassify (const studio_t *s, studio_animset_t *set)
+static void classify (const studio_t *s, studio_animset_t *set, int want_unsil)
 {
 	static const char *const idle[] = {"idle1", "idle", NULL};
 	static const char *const draw[] = {"draw", "deploy", "pullout", NULL};
 	static const char *const reload[] = {"reload", NULL};
 	static const char *const holster[] = {"holster", "putaway", "undeploy", NULL};
+	static const char *const attach[] = {"add_silencer", "attach_silencer", "silencer_on", "attach", NULL};
+	static const char *const detach[] = {"detach_silencer", "remove_silencer", "silencer_off", "detach", NULL};
+	static const char *const shstart[] = {"start_reload", "reload_start", "startreload", NULL};
+	static const char *const shins[] = {"insert", "reload_insert", NULL};
+	static const char *const shend[] = {"after_reload", "reload_end", "end_reload", "pump", NULL};
 	int n = STUDIO_HDR (s)->numseq, i, k;
 
 	memset (set, 0, sizeof *set);
-	set->idle = find_seq (s, idle);
-	set->draw = find_seq (s, draw);
-	set->reload = find_seq (s, reload);
-	set->holster = find_seq (s, holster);
+	set->idle = find_seq (s, idle, want_unsil);
+	set->draw = find_seq (s, draw, want_unsil);
+	set->reload = find_seq (s, reload, want_unsil);
+	set->holster = find_seq (s, holster, want_unsil);
+	set->role[SROLE_ATTACH] = want_unsil ? -1 : find_seq (s, attach, 0);
+	set->role[SROLE_DETACH] = want_unsil ? -1 : find_seq (s, detach, 0);
+	set->role[SROLE_SHELL_START] = want_unsil ? -1 : find_seq (s, shstart, 0);
+	set->role[SROLE_SHELL_INSERT] = want_unsil ? -1 : find_seq (s, shins, 0);
+	set->role[SROLE_SHELL_END] = want_unsil ? -1 : find_seq (s, shend, 0);
 
 	/* every shot sequence (shoot1, shoot2, ...); dry-fire ones are not shots */
 	for (i = 0; i < n && set->numfire < STUDIO_ANIM_MAXFIRE; i++)
@@ -60,8 +92,9 @@ void Studio_AnimClassify (const studio_t *s, studio_animset_t *set)
 		static const char *const shot[] = {"shoot", "fire", "attack", NULL};
 		char l[33];
 		int hit = 0;
-		memcpy (l, Studio_Seq (s, i)->label, 32);      /* labels are not guaranteed to be terminated */
-		l[32] = 0;
+		seq_label (s, i, l);
+		if (!usable (s, i, want_unsil))
+			continue;
 		for (k = 0; shot[k]; k++)
 			if (label_is (l, shot[k], 1))
 				hit = 1;
@@ -69,6 +102,9 @@ void Studio_AnimClassify (const studio_t *s, studio_animset_t *set)
 			set->fire[set->numfire++] = i;
 	}
 }
+
+void Studio_AnimClassify (const studio_t *s, studio_animset_t *set) { classify (s, set, 0); }
+void Studio_AnimClassifyUnsil (const studio_t *s, studio_animset_t *set) { classify (s, set, 1); }
 
 /* ---- timing ---- */
 
@@ -384,13 +420,67 @@ void Studio_AnimInit (studio_anim_t *a, const studio_t *s)
 {
 	memset (a, 0, sizeof *a);
 	a->s = s;
-	Studio_AnimClassify (s, &a->set);
+	Studio_AnimClassify (s, &a->sets[0]);
+	Studio_AnimClassifyUnsil (s, &a->sets[1]);
+	a->set = a->sets[0];
 	a->state = SA_NONE;
 	a->lastfire = -1;
 	a->rng = 0x9E3779B9u;
 	a->fade_scale = 1.0f;
 	a->prev_frame = -1.0f;
 	a->ctl[0] = a->ctl[1] = a->ctl[2] = a->ctl[3] = 127;
+}
+
+/* the unsil set with every missing piece taken from the plain one */
+static void merge_unsil (studio_animset_t *out, const studio_animset_t *plain, const studio_animset_t *un)
+{
+	int i;
+	*out = *plain;
+	if (un->idle >= 0) out->idle = un->idle;
+	if (un->draw >= 0) out->draw = un->draw;
+	if (un->reload >= 0) out->reload = un->reload;
+	if (un->holster >= 0) out->holster = un->holster;
+	if (un->numfire > 0)
+	{
+		out->numfire = un->numfire;
+		for (i = 0; i < un->numfire; i++)
+			out->fire[i] = un->fire[i];
+	}
+}
+
+void Studio_AnimSetUnsil (studio_anim_t *a, int on)
+{
+	int old_idle = a->set.idle;
+
+	on = on ? 1 : 0;
+	if (a->busy || on == a->unsil)
+		return;
+	a->unsil = on;
+	if (on)
+		merge_unsil (&a->set, &a->sets[0], &a->sets[1]);
+	else
+		a->set = a->sets[0];
+	a->lastfire = -1;
+	/* an idle that is playing right now changes with it; anything else finishes first */
+	if (a->state == SA_IDLE && a->seq == old_idle && a->set.idle >= 0 && a->set.idle != old_idle)
+		enter (a, SA_IDLE, a->set.idle, a->now);
+}
+
+studio_trigresult_t Studio_AnimPlayRole (studio_anim_t *a, studio_role_t role, float now)
+{
+	int seq;
+
+	if (a->busy || (int)role < 0 || role >= SROLE_NUM)
+		return STRIG_REJECTED;
+	seq = a->set.role[role];
+	if (seq < 0)
+		return STRIG_REJECTED;
+	Studio_AnimUpdate (a, now);
+	if (a->state == SA_NONE || a->state == SA_HOLSTER || a->state == SA_HOLSTERED)
+		return STRIG_REJECTED;
+	enter (a, SA_CUSTOM, seq, now);
+	Studio_AnimUpdate (a, now);                         /* frame-0 events fire right away */
+	return STRIG_ACCEPTED;
 }
 
 void Studio_AnimSetEventHandler (studio_anim_t *a, studio_event_fn fn, void *user) { a->event_fn = fn; a->user = user; }

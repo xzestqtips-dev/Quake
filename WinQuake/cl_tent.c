@@ -184,6 +184,20 @@ void CL_ParseTEnt (void)
 		}
 		break;
 		
+	case TE_CSDECAL:			// cs16q: bullet hole decal
+		{
+			vec3_t	dn;
+
+			pos[0] = MSG_ReadCoord ();
+			pos[1] = MSG_ReadCoord ();
+			pos[2] = MSG_ReadCoord ();
+			dn[0] = MSG_ReadChar () / 127.0f;
+			dn[1] = MSG_ReadChar () / 127.0f;
+			dn[2] = MSG_ReadChar () / 127.0f;
+			CSFX_AddDecal (pos, dn);
+		}
+		break;
+
 	case TE_GUNSHOT:			// bullet hitting wall
 		pos[0] = MSG_ReadCoord ();
 		pos[1] = MSG_ReadCoord ();

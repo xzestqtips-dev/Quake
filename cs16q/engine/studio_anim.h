@@ -5,6 +5,9 @@
  *   - knows which sequences are the draw / idle / fire / reload / holster ones (from their labels)
  *   - states: DRAW -> IDLE, IDLE (loops), FIRE -> IDLE, RELOAD -> IDLE, HOLSTER -> HOLSTERED,
  *     CUSTOM (any other sequence: plays once then returns to idle, or loops if the sequence loops)
+ *   - an "unsilenced" set: sequences whose label contains "unsil" (idle_unsil, shoot1_unsil, ...) replace the plain ones
+ *     while Studio_AnimSetUnsil is on (CS 1.6 USP / M4A1: the plain sequences are the silenced ones); a missing one falls back
+ *   - named one-shot sequences (silencer on / off, shotgun start / insert / finish): Studio_AnimPlayRole
  *   - a rule table decides what each input may interrupt (no firing while drawing or reloading,
  *     a weapon switch cancels anything, ...); an input that is only too early is kept briefly
  *     and replayed when the current state ends
@@ -44,10 +47,14 @@ typedef enum {
 	STRIG_DEFERRED        /* too early: replayed when the current state ends, if still fresh */
 } studio_trigresult_t;
 
+/* one-shot sequences looked up by label; they play once as SA_CUSTOM and return to idle */
+typedef enum { SROLE_ATTACH = 0, SROLE_DETACH, SROLE_SHELL_START, SROLE_SHELL_INSERT, SROLE_SHELL_END, SROLE_NUM } studio_role_t;
+
 /* which sequence plays which role; -1 = model has none */
 typedef struct {
 	int idle, draw, reload, holster;
 	int fire[STUDIO_ANIM_MAXFIRE]; int numfire;
+	int role[SROLE_NUM];
 } studio_animset_t;
 
 /* Called once per event as the animation passes it. event is the model's event number
@@ -56,7 +63,9 @@ typedef void (*studio_event_fn) (void *user, int event, const char *options);
 
 typedef struct studio_anim_s {
 	const studio_t *s;
-	studio_animset_t set;
+	studio_animset_t set;      /* the one in use */
+	studio_animset_t sets[2];  /* [0] plain labels, [1] "unsil" labels with fallbacks to [0] */
+	int unsil;
 
 	studio_state_t state;
 	int seq;
@@ -86,8 +95,17 @@ void Studio_AnimInit (studio_anim_t *a, const studio_t *s);
 void Studio_AnimSetEventHandler (studio_anim_t *a, studio_event_fn fn, void *user);
 void Studio_AnimSetSeed (studio_anim_t *a, unsigned int seed);
 
-/* Find the draw/idle/fire/reload/holster sequences of a model by label. */
+/* Find the draw/idle/fire/reload/holster sequences of a model by label. Labels containing "unsil" are left out. */
 void Studio_AnimClassify (const studio_t *s, studio_animset_t *set);
+/* The same for the "unsil" labels only; fields the model has no unsil sequence for stay -1 / numfire 0. */
+void Studio_AnimClassifyUnsil (const studio_t *s, studio_animset_t *set);
+
+/* Use the unsilenced sequences (1) or the plain ones (0) from the next transition on. An idle that is playing is swapped at once.
+ * Models without unsil sequences ignore this. */
+void Studio_AnimSetUnsil (studio_anim_t *a, int on);
+
+/* Play a named one-shot sequence now. STRIG_REJECTED if the model has none or the weapon is not drawn. */
+studio_trigresult_t Studio_AnimPlayRole (studio_anim_t *a, studio_role_t role, float now);
 
 /* Advance the clock: delivers events, finishes sequences, runs the automatic transitions. */
 void Studio_AnimUpdate (studio_anim_t *a, float now);

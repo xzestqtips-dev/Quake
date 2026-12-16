@@ -15,6 +15,8 @@ set(CS16Q_PLATFORM
   ${CMAKE_CURRENT_LIST_DIR}/platform/cd_null.c
   # GoldSrc studio ("MDL") models: validator + engine glue
   ${CMAKE_CURRENT_LIST_DIR}/engine/studio.c ${CMAKE_CURRENT_LIST_DIR}/engine/studio_pose.c ${CMAKE_CURRENT_LIST_DIR}/engine/studio_anim.c ${CMAKE_CURRENT_LIST_DIR}/engine/studio_draw.c ${CMAKE_CURRENT_LIST_DIR}/engine/gl_studio.c
+  # CS 1.6 client effects: scope overlay + zoom, bullet decals, muzzle flash glow
+  ${CMAKE_CURRENT_LIST_DIR}/engine/gl_csfx.c
   # GoldSrc maps and textures: validators (no engine dependencies)
   ${CMAKE_CURRENT_LIST_DIR}/engine/bsp30.c ${CMAKE_CURRENT_LIST_DIR}/engine/wad3.c
   # CS 1.6 menu from GameMenu.res + language files

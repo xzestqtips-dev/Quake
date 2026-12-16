@@ -1,0 +1,810 @@
+diff --git a/WinQuake/cl_tent.c b/WinQuake/cl_tent.c
+index 546e832..b73951a 100644
+--- a/WinQuake/cl_tent.c
++++ b/WinQuake/cl_tent.c
+@@ -184,6 +184,20 @@ void CL_ParseTEnt (void)
+ 		}
+ 		break;
+ 		
++	case TE_CSDECAL:			// cs16q: bullet hole decal
++		{
++			vec3_t	dn;
++
++			pos[0] = MSG_ReadCoord ();
++			pos[1] = MSG_ReadCoord ();
++			pos[2] = MSG_ReadCoord ();
++			dn[0] = MSG_ReadChar () / 127.0f;
++			dn[1] = MSG_ReadChar () / 127.0f;
++			dn[2] = MSG_ReadChar () / 127.0f;
++			CSFX_AddDecal (pos, dn);
++		}
++		break;
++
+ 	case TE_GUNSHOT:			// bullet hitting wall
+ 		pos[0] = MSG_ReadCoord ();
+ 		pos[1] = MSG_ReadCoord ();
+diff --git a/WinQuake/gl_model.c b/WinQuake/gl_model.c
+index c079564..c8e1f4c 100644
+--- a/WinQuake/gl_model.c
++++ b/WinQuake/gl_model.c
+@@ -55,6 +55,7 @@ void Mod_Init (void)
+ 	Cvar_RegisterVariable (&gl_subdivide_size);
+ 	memset (mod_novis, 0xff, sizeof(mod_novis));
+ 	Studio_Init ();
++	CSFX_Init ();		// cs16q: scope / decal / flash cvars
+ }
+ 
+ /*
+diff --git a/WinQuake/gl_rmain.c b/WinQuake/gl_rmain.c
+index e2f3a02..f8918ef 100644
+--- a/WinQuake/gl_rmain.c
++++ b/WinQuake/gl_rmain.c
+@@ -678,6 +678,9 @@ void R_DrawViewModel (void)
+ 	if (cl.stats[STAT_HEALTH] <= 0)
+ 		return;
+ 
++	if (CSFX_ZoomFov ())	// cs16q: no gun while zoomed
++		return;
++
+ 	currententity = &cl.viewent;
+ 	if (!currententity->model)
+ 		return;
+@@ -973,6 +976,8 @@ void R_RenderScene (void)
+ 
+ 	GL_DisableMultitexture();
+ 
++	CSFX_DrawDecals ();	// cs16q: bullet holes
++
+ 	R_RenderDlights ();
+ 
+ 	R_DrawParticles ();
+diff --git a/WinQuake/gl_rmisc.c b/WinQuake/gl_rmisc.c
+index c9719b5..d7f4b91 100644
+--- a/WinQuake/gl_rmisc.c
++++ b/WinQuake/gl_rmisc.c
+@@ -379,6 +379,8 @@ R_NewMap
+ void R_NewMap (void)
+ {
+ 	int		i;
++
++	CSFX_Reset ();		// cs16q: decals and zoom do not survive a new map
+ 	
+ 	for (i=0 ; i<256 ; i++)
+ 		d_lightstylevalue[i] = 264;		// normal light value
+diff --git a/WinQuake/gl_screen.c b/WinQuake/gl_screen.c
+index b6f66fc..5af8565 100644
+--- a/WinQuake/gl_screen.c
++++ b/WinQuake/gl_screen.c
+@@ -326,7 +326,7 @@ static void SCR_CalcRefdef (void)
+ 	else 
+ 		r_refdef.vrect.y = (h - r_refdef.vrect.height)/2;
+ 
+-	r_refdef.fov_x = scr_fov.value;
++	r_refdef.fov_x = CSFX_Fov (scr_fov.value);	// cs16q: zoomed while scoped
+ 	r_refdef.fov_y = CalcFov (r_refdef.fov_x, r_refdef.vrect.width, r_refdef.vrect.height);
+ 
+ 	scr_vrect = r_refdef.vrect;
+@@ -853,9 +853,9 @@ void SCR_UpdateScreen (void)
+ 	//
+ 	// determine size of refresh window
+ 	//
+-	if (oldfov != scr_fov.value)
++	if (oldfov != CSFX_Fov (scr_fov.value))
+ 	{
+-		oldfov = scr_fov.value;
++		oldfov = CSFX_Fov (scr_fov.value);
+ 		vid.recalc_refdef = true;
+ 	}
+ 
+@@ -905,7 +905,8 @@ void SCR_UpdateScreen (void)
+ 	}
+ 	else
+ 	{
+-		if (crosshair.value)
++		CSFX_DrawScope ();	// cs16q: sniper scope mask
++		if (crosshair.value && !CSFX_ScopeOverlay ())
+ 			Draw_Character (scr_vrect.x + scr_vrect.width/2, scr_vrect.y + scr_vrect.height/2, '+');
+ 		
+ 		SCR_DrawRam ();
+diff --git a/WinQuake/glquake.h b/WinQuake/glquake.h
+index f3c253c..6a86bbe 100644
+--- a/WinQuake/glquake.h
++++ b/WinQuake/glquake.h
+@@ -249,3 +249,15 @@ extern qboolean gl_mtexable;
+ 
+ void GL_DisableMultitexture(void);
+ void GL_EnableMultitexture(void);
++
++// cs16q: client effects (cs16q/engine/gl_csfx.c)
++void	CSFX_Init (void);
++void	CSFX_Reset (void);
++float	CSFX_ZoomFov (void);				// 0 = not zoomed
++float	CSFX_Fov (float base);
++int		CSFX_ScopeOverlay (void);
++float	CSFX_SensScale (void);
++void	CSFX_DrawScope (void);
++void	CSFX_AddDecal (vec3_t org, vec3_t normal);
++void	CSFX_DrawDecals (void);
++void	CSFX_DrawFlash (vec3_t pos, float size);
+diff --git a/WinQuake/protocol.h b/WinQuake/protocol.h
+index 01780f8..7c0087b 100644
+--- a/WinQuake/protocol.h
++++ b/WinQuake/protocol.h
+@@ -159,6 +159,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ 
+ // PGM 01/21/97 
+ #define TE_BEAM				13
++#define TE_CSDECAL			30	// cs16q: bullet hole: coord pos[3], char normal[3] (/127)
+ // PGM 01/21/97 
+ 
+ #ifdef QUAKE2
+diff --git a/cs16q/README.md b/cs16q/README.md
+index f1297a9..5fb0dc5 100644
+--- a/cs16q/README.md
++++ b/cs16q/README.md
+@@ -25,6 +25,7 @@ which would otherwise `Sys_Error` on a studio entity).
+ - `engine/sv_pm.c`      Quake server glue: fills `playermove_t` from the edict, traces through `SV_Move`, runs `PM_Move`, writes the result back, fires `SV_Impact` for touched entities
+ - `engine/wpn_cs.[ch]`  CS 1.6 weapon rules: table of all 25 weapons (guns + knife), fire rate, semi/auto, magazine + reserve, reload, draw delay, scope, accuracy + spread per state (air / moving / standing / ducking), view punch, range falloff, hitgroup multipliers, armor absorption, simplified wall penetration. No engine dependencies
+ - `engine/sv_wpn.c`     Quake server glue for the above (traces with `SV_Move`, damage through the progs' `T_Damage`, ammo on the HUD, commands, view model precache)
++- `engine/gl_csfx.c`    client effects: sniper scope (zoom FOV + black overlay + sensitivity scale), bullet hole decals, muzzle flash glow; textures are generated, no files needed. Hooks in `gl_screen.c`, `gl_rmain.c`, `gl_rmisc.c`, `gl_model.c`, `cl_tent.c`, `protocol.h` (`TE_CSDECAL`), `glquake.h`, `platform/in_sdl.c`, `gl_studio.c`
+ - `tests/wpn_test.c`    weapon checks + 300k-step fuzz under ASAN/UBSan (also run by CI)
+ - `tests/hull_test.c`   real `world.c` against a fake BSP: the 72 unit standing hull (stacked hull-1 slabs), ceilings, walls, startsolid (also run by CI)
+ - `tests/pm_test.c`     movement checks against a fake floor/wall world (800 gravity, 45 unit jump, 320 max speed, 384 bunnyhop cap, duck hull and view height) + 300k-step fuzz under ASAN/UBSan (also run by CI)
+@@ -186,8 +187,18 @@ hides `.button0` from the progs so QuakeC never fires its own weapons; `SV_ReadC
+   too, loose files only, by naming the sound `../sounds/weapons/<file>.wav`). A shot plays the weapon's fire sound (`ak47-1.wav`, `ak47-2.wav` alternate, names in `firesounds[]`,
+   from memory) on CHAN_WEAPON. Reload plays `<weapon>_clipout.wav` / `<weapon>_clipin.wav` a third and two thirds into the reload, draw plays `<weapon>_deploy.wav`
+   (`knife_deploy1.wav`), both on CHAN_ITEM, and only for a weapon whose view model has no 5004 event in a sequence labelled reload / draw, since `gl_studio.c` plays those
+-  events itself. Dry fire, silenced / burst sounds, shell-by-shell shotgun reload sounds and the footsteps are not done. Not run: no sound files were available to test with.
+-- Not done: the scope overlay / FOV, muzzle flash, bullet decals, shields,
++  events itself. Silenced / burst sounds and shell-by-shell shotgun reload sounds are not done. Not run: no sound files were available to test with.
++- Footsteps and dry fire (`sv_wpn.c`): running (>= 150 units/s, on the ground, not ducking) plays `player/pl_step1-4.wav` (`pl_dirt1-4.wav` if those are missing) on CHAN_BODY at half
++  volume every 0.3-0.4 s (cvar `cs_footsteps`); there is no material lookup, every surface sounds the same, and no landing or ladder sounds. Pulling the trigger on an empty
++  magazine with no reserve plays `weapons/dryfire_pistol.wav` / `dryfire_rifle.wav` (cvar `cs_wpnsound`).
++- Scope: `Wpn_Scope` (`cs_scope`) changes the zoom; `SV_CSClientData` stuffs `cs_zoomfov <deg>;cs_zoomscope <0|1>` to the client when it changes (AWP 40 / 10, Scout / G3SG1 / SG550 40 / 15,
++  SG552 55 without the mask; the AUG has no scope in the weapon table). The client renders with that FOV, hides the view model, draws the black circle mask with a cross instead of the
++  crosshair, and scales mouse sensitivity by zoom FOV / `fov`. A new map resets it.
++- Bullet holes: a bullet that hits the world sends `TE_CSDECAL` (position + normal); the client keeps the last 256 as flat quads (cvar `cs_decals`). No decals on brush entities, no
++  exit holes on penetrated walls, not lit by the map.
++- Muzzle flash: the 5001 model event shows an additive glow at the model's attachment 0 for 0.06 s on the view model (cvar `cs_flash`), on top of the existing light. No sprite files,
++  no third-person flash. None of the client effects have been seen on a real screen.
++- Not done: shields,
+   grenades, C4, silencer / burst / glock mode switches, buy system, real shell-by-shell shotgun reload (approximated as reload time per missing shell), real material-based
+   penetration, drop / pick up of weapons. The glue is syntax-checked against the real WinQuake headers but has not been run with a real `progs.dat`:
+   stock QuakeC may overwrite `.currentammo` / `.weaponmodel` after the hook.
+diff --git a/cs16q/engine/gl_csfx.c b/cs16q/engine/gl_csfx.c
+new file mode 100644
+index 0000000..1814be8
+--- /dev/null
++++ b/cs16q/engine/gl_csfx.c
+@@ -0,0 +1,297 @@
++/*
++ * gl_csfx.c - client side CS effects: sniper scope (zoom FOV + overlay), bullet decals, muzzle flash glow.
++ *
++ * Scope: the server (sv_wpn.c) stuffs "cs_zoomfov <deg>;cs_zoomscope <0|1>" whenever the zoom of the weapon in hand changes.
++ *   CSFX_Fov()        the FOV to render with (gl_screen.c SCR_CalcRefdef)
++ *   CSFX_ZoomFov()    0 when not zoomed (view model is hidden while zoomed)
++ *   CSFX_ScopeOverlay() 1 when the black scope overlay replaces the crosshair
++ *   CSFX_DrawScope()  black mask with a circular hole and a thin cross, drawn in 2D after the 3D view
++ *   CSFX_SensScale()  mouse sensitivity factor while zoomed (zoom FOV / normal FOV)
++ *
++ * Decals: the server sends TE_CSDECAL (position + normal) for bullets that hit the world.
++ *   CSFX_AddDecal / CSFX_DrawDecals / CSFX_Reset (new map clears them and the zoom)
++ *
++ * Muzzle flash: gl_studio.c calls CSFX_DrawFlash with the world position of the model's muzzle attachment on a 5001 event.
++ *
++ * Cvars: cs_decals 1, cs_flash 1.  The textures are generated here, no files are needed.
++ */
++#include "quakedef.h"
++
++extern cvar_t	scr_fov;
++extern vrect_t	scr_vrect;
++
++cvar_t	cs_zoomfov = {"cs_zoomfov", "0"};		// set by the server
++cvar_t	cs_zoomscope = {"cs_zoomscope", "0"};	// set by the server
++cvar_t	cs_decals = {"cs_decals", "1", true};
++cvar_t	cs_flash = {"cs_flash", "1", true};
++
++static int		decaltex, flashtex;
++
++#define MAX_CDECALS	256
++
++typedef struct
++{
++	vec3_t	org, right, up;
++} cdecal_t;
++
++static cdecal_t	decals[MAX_CDECALS];
++static int		ndecals, nextdecal;
++
++/*
++==================
++Textures: 16x16 bullet hole (dark centre, soft edge) and 32x32 additive glow.
++==================
++*/
++static int CSFX_MakeTexture (int size, int kind)
++{
++	byte	*px;
++	int		x, y, tex;
++	float	dx, dy, r, a;
++
++	px = malloc (size * size * 4);
++	if (!px)
++		return 0;
++	for (y = 0; y < size; y++)
++		for (x = 0; x < size; x++)
++		{
++			byte	*o = px + (y * size + x) * 4;
++
++			dx = ((float)x + 0.5f) / size * 2.0f - 1.0f;
++			dy = ((float)y + 0.5f) / size * 2.0f - 1.0f;
++			r = (float)sqrt (dx * dx + dy * dy);
++			if (kind == 0)		// bullet hole
++			{
++				a = r < 0.35f ? 1.0f : (r < 0.9f ? (0.9f - r) / 0.55f : 0.0f);
++				o[0] = 28; o[1] = 26; o[2] = 24;
++				o[3] = (byte)(a * 235);
++			}
++			else				// glow: warm white, falls off to black (added to the scene)
++			{
++				a = 1.0f - r;
++				if (a < 0) a = 0;
++				a = a * a;
++				o[0] = (byte)(255 * a); o[1] = (byte)(215 * a); o[2] = (byte)(130 * a);
++				o[3] = 255;
++			}
++		}
++	tex = texture_extension_number++;
++	GL_Bind (tex);
++	glTexImage2D (GL_TEXTURE_2D, 0, GL_RGBA, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
++	glTexParameterf (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	glTexParameterf (GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	free (px);
++	return tex;
++}
++
++void CSFX_Init (void)
++{
++	Cvar_RegisterVariable (&cs_zoomfov);
++	Cvar_RegisterVariable (&cs_zoomscope);
++	Cvar_RegisterVariable (&cs_decals);
++	Cvar_RegisterVariable (&cs_flash);
++}
++
++// textures are made on first use, when there is a GL context
++static void CSFX_EnsureTextures (void)
++{
++	if (!decaltex)
++		decaltex = CSFX_MakeTexture (16, 0);
++	if (!flashtex)
++		flashtex = CSFX_MakeTexture (32, 1);
++}
++
++void CSFX_Reset (void)
++{
++	ndecals = nextdecal = 0;
++	Cvar_SetValue ("cs_zoomfov", 0);
++	Cvar_SetValue ("cs_zoomscope", 0);
++}
++
++/*
++==================
++Scope
++==================
++*/
++float CSFX_ZoomFov (void)
++{
++	return cs_zoomfov.value >= 1 && cs_zoomfov.value < 180 ? cs_zoomfov.value : 0;
++}
++
++float CSFX_Fov (float base)
++{
++	float	z = CSFX_ZoomFov ();
++
++	return z ? z : base;
++}
++
++int CSFX_ScopeOverlay (void)
++{
++	return CSFX_ZoomFov () && cs_zoomscope.value && cl.stats[STAT_HEALTH] > 0;
++}
++
++float CSFX_SensScale (void)
++{
++	float	z = CSFX_ZoomFov ();
++
++	if (!z || scr_fov.value < 1)
++		return 1.0f;
++	return z / scr_fov.value;
++}
++
++#define SCOPE_SEGMENTS	72
++
++void CSFX_DrawScope (void)
++{
++	float	cx, cy, r, outer, a;
++	int		i;
++
++	if (!CSFX_ScopeOverlay ())
++		return;
++	cx = scr_vrect.x + scr_vrect.width * 0.5f;
++	cy = scr_vrect.y + scr_vrect.height * 0.5f;
++	r = (scr_vrect.height < scr_vrect.width ? scr_vrect.height : scr_vrect.width) * 0.5f;
++	outer = (float)(vid.width + vid.height);
++
++	glDisable (GL_TEXTURE_2D);
++	glColor4f (0, 0, 0, 1);
++	glBegin (GL_TRIANGLE_STRIP);
++	for (i = 0; i <= SCOPE_SEGMENTS; i++)
++	{
++		a = (float)i * (2.0f * (float)M_PI / SCOPE_SEGMENTS);
++		glVertex2f (cx + r * (float)cos (a), cy + r * (float)sin (a));
++		glVertex2f (cx + outer * (float)cos (a), cy + outer * (float)sin (a));
++	}
++	glEnd ();
++	// thin cross through the centre, spanning the circle
++	glBegin (GL_QUADS);
++	glVertex2f (cx - r, cy - 0.5f);  glVertex2f (cx + r, cy - 0.5f);
++	glVertex2f (cx + r, cy + 0.5f);  glVertex2f (cx - r, cy + 0.5f);
++	glVertex2f (cx - 0.5f, cy - r);  glVertex2f (cx + 0.5f, cy - r);
++	glVertex2f (cx + 0.5f, cy + r);  glVertex2f (cx - 0.5f, cy + r);
++	glEnd ();
++	glColor4f (1, 1, 1, 1);
++	glEnable (GL_TEXTURE_2D);
++}
++
++/*
++==================
++Decals
++==================
++*/
++void CSFX_AddDecal (vec3_t org, vec3_t normal)
++{
++	cdecal_t	*d;
++	vec3_t		n, t, b, ref;
++	float		len, size;
++
++	VectorCopy (normal, n);
++	len = (float)sqrt (DotProduct (n, n));
++	if (len < 0.5f)
++		return;
++	VectorScale (n, 1.0f / len, n);
++
++	if (n[2] > 0.9f || n[2] < -0.9f)
++	{
++		ref[0] = 1; ref[1] = 0; ref[2] = 0;
++	}
++	else
++	{
++		ref[0] = 0; ref[1] = 0; ref[2] = 1;
++	}
++	CrossProduct (n, ref, t);
++	VectorNormalize (t);
++	CrossProduct (n, t, b);
++
++	size = 2.0f + (float)(rand () & 7) * 0.15f;		// half size in units
++	d = &decals[nextdecal];
++	nextdecal = (nextdecal + 1) % MAX_CDECALS;
++	if (ndecals < MAX_CDECALS)
++		ndecals++;
++	VectorMA (org, 0.3f, n, d->org);					// just off the wall
++	VectorScale (t, size, d->right);
++	VectorScale (b, size, d->up);
++}
++
++void CSFX_DrawDecals (void)
++{
++	int		i;
++	vec3_t	v, p;
++	float	maxdist2 = 1024.0f * 1024.0f;
++
++	if (!cs_decals.value || !ndecals || !r_drawentities.value)
++		return;
++	CSFX_EnsureTextures ();
++	if (!decaltex)
++		return;
++
++	GL_Bind (decaltex);
++	glEnable (GL_BLEND);
++	glBlendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++	glTexEnvf (GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
++	glDepthMask (0);
++	glEnable (GL_POLYGON_OFFSET_FILL);
++	glPolygonOffset (-1, -2);
++	glColor4f (1, 1, 1, 1);
++	glBegin (GL_QUADS);
++	for (i = 0; i < ndecals; i++)
++	{
++		const cdecal_t	*d = &decals[i];
++
++		VectorSubtract (d->org, r_origin, v);
++		if (DotProduct (v, v) > maxdist2)
++			continue;
++		VectorSubtract (d->org, d->right, p);  VectorSubtract (p, d->up, p);
++		glTexCoord2f (0, 0);  glVertex3fv (p);
++		VectorAdd (d->org, d->right, p);  VectorSubtract (p, d->up, p);
++		glTexCoord2f (1, 0);  glVertex3fv (p);
++		VectorAdd (d->org, d->right, p);  VectorAdd (p, d->up, p);
++		glTexCoord2f (1, 1);  glVertex3fv (p);
++		VectorSubtract (d->org, d->right, p);  VectorAdd (p, d->up, p);
++		glTexCoord2f (0, 1);  glVertex3fv (p);
++	}
++	glEnd ();
++	glDisable (GL_POLYGON_OFFSET_FILL);
++	glDepthMask (1);
++	glDisable (GL_BLEND);
++	glTexEnvf (GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
++}
++
++/*
++==================
++Muzzle flash: a camera facing additive glow at `pos` (world space), `size` = half width in units.
++Called from inside R_DrawViewModel, so the depth range is already the view model's.
++==================
++*/
++void CSFX_DrawFlash (vec3_t pos, float size)
++{
++	vec3_t	r, u, p;
++
++	if (!cs_flash.value)
++		return;
++	CSFX_EnsureTextures ();
++	if (!flashtex)
++		return;
++	VectorScale (vright, size, r);
++	VectorScale (vup, size, u);
++
++	GL_Bind (flashtex);
++	glEnable (GL_BLEND);
++	glBlendFunc (GL_ONE, GL_ONE);
++	glTexEnvf (GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
++	glDepthMask (0);
++	glColor4f (1, 1, 1, 1);
++	glBegin (GL_QUADS);
++	VectorSubtract (pos, r, p);  VectorSubtract (p, u, p);
++	glTexCoord2f (0, 0);  glVertex3fv (p);
++	VectorAdd (pos, r, p);  VectorSubtract (p, u, p);
++	glTexCoord2f (1, 0);  glVertex3fv (p);
++	VectorAdd (pos, r, p);  VectorAdd (p, u, p);
++	glTexCoord2f (1, 1);  glVertex3fv (p);
++	VectorSubtract (pos, r, p);  VectorAdd (p, u, p);
++	glTexCoord2f (0, 1);  glVertex3fv (p);
++	glEnd ();
++	glDepthMask (1);
++	glDisable (GL_BLEND);
++	glBlendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++	glTexEnvf (GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
++}
+diff --git a/cs16q/engine/gl_studio.c b/cs16q/engine/gl_studio.c
+index d57fcbb..223e043 100644
+--- a/cs16q/engine/gl_studio.c
++++ b/cs16q/engine/gl_studio.c
+@@ -275,6 +275,9 @@ static int Studio_Slot (entity_t *e)
+ 	return -1;
+ }
+ 
++static float	flash_until;		/* view model muzzle flash glow (gl_csfx.c) shows until this client time */
++static int		flash_att;			/* attachment of the muzzle */
++
+ /* model events: 5004 plays a sound, 5001 is the muzzle flash light. Others are ignored for now. */
+ static void Studio_OnEvent (void *user, int event, const char *options)
+ {
+@@ -301,6 +304,14 @@ static void Studio_OnEvent (void *user, int event, const char *options)
+ 		}
+ 		break;
+ 	case 5001:
++		if (e == &cl.viewent)
++		{
++			int	k = 0;
++
++			while (options[k] == ' ') k++;
++			flash_att = (options[k] >= '0' && options[k] <= '9') ? options[k] - '0' : 0;
++			flash_until = cl.time + 0.06f;
++		}
+ 		{
+ 			dlight_t	*dl = CL_AllocDlight (ent);
+ 			vec3_t		fv, rv, uv;
+@@ -493,6 +504,28 @@ void R_DrawStudioModel (entity_t *e)
+ 	glTexEnvf (GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+ 	glShadeModel (GL_FLAT);
+ 	glPopMatrix ();
++
++	/* muzzle flash glow at the model's muzzle attachment, in world space */
++	if (e == &cl.viewent && cl.time < flash_until)
++	{
++		const studiohdr_t			*h = STUDIO_HDR (s);
++		const mstudioattachment_t	*at;
++		vec3_t						p, wp;
++
++		VectorCopy (vec3_origin, p);
++		p[0] = 20;									/* no attachment: in front of the gun */
++		if (flash_att < h->numattachments)
++		{
++			at = (const mstudioattachment_t *)(s->data + h->attachmentindex) + flash_att;
++			if (at->bone >= 0 && at->bone < h->numbones)
++				for (i = 0; i < 3; i++)
++					p[i] = bones[at->bone][i][0] * at->org[0] + bones[at->bone][i][1] * at->org[1]
++						+ bones[at->bone][i][2] * at->org[2] + bones[at->bone][i][3];
++		}
++		for (i = 0; i < 3; i++)					/* model x forward, y left, z up */
++			wp[i] = e->origin[i] + fwd[i] * p[0] - right[i] * p[1] + up[i] * p[2];
++		CSFX_DrawFlash (wp, 6.0f + (float)(rand () & 3));
++	}
+ }
+ 
+ /* studio_info <models/x.mdl>: load a model and print what is in it */
+diff --git a/cs16q/engine/sv_wpn.c b/cs16q/engine/sv_wpn.c
+index 84826a4..12dc939 100644
+--- a/cs16q/engine/sv_wpn.c
++++ b/cs16q/engine/sv_wpn.c
+@@ -16,6 +16,10 @@
+  * Reload (clip out / clip in) and draw sounds are played here only when the view model has no 5004 sound event in its
+  * reload / draw sequences, because gl_studio.c already plays those; otherwise they would sound twice.  Cvar cs_wpnsound 0 = silent.
+  *
++ * Dry fire (empty magazine, nothing to reload with) and footsteps (player/pl_step1-4.wav, or pl_dirt1-4.wav) are played here too.
++ * Scope: when the zoom of the weapon in hand changes, "cs_zoomfov <deg>;cs_zoomscope <0|1>" is stuffed to the client (gl_csfx.c).
++ * Bullets that hit the world also send TE_CSDECAL (position + normal) for bullet holes.
++ *
+  * Damage goes through the progs' T_Damage so kills, scores and pain sounds still work; CS armor is applied here
+  * and Quake's own armor is switched off around the call.
+  *
+@@ -29,6 +33,7 @@
+ 
+ cvar_t	cs_wpn = {"cs_wpn", "1"};
+ cvar_t	cs_wpnsound = {"cs_wpnsound", "1"};
++cvar_t	cs_footsteps = {"cs_footsteps", "1"};
+ 
+ dfunction_t *ED_FindFunction (char *name);
+ 
+@@ -43,6 +48,10 @@ typedef struct
+ 	int				reloading;		// a reload was running at the end of the last frame
+ 	int				animctr;		// view model trigger counter (6 bits)
+ 	int				animframe;		// what goes out as .weaponframe: counter << 2 | trigger
++	int				zoomkey;		// weapon * 4 + zoom level last sent to the client, 0 = none
++	int				stepidx;
++	float			nextstep;
++	float			drynext;
+ 	int				sndalt;			// alternates between the fire sounds of a weapon
+ 	int				npend;			// timed sounds not yet played (clip out / clip in)
+ 	float			pendtime[2];
+@@ -59,6 +68,9 @@ static char		*snd_fire[WPN_MAXID][2];
+ static char		*snd_clipout[WPN_MAXID];
+ static char		*snd_clipin[WPN_MAXID];
+ static char		*snd_draw[WPN_MAXID];
++static char		*snd_dry[2];			// dry fire: pistol, rifle
++static char		*snd_step[4];
++static int		nsteps;
+ 
+ // fire sound files (without "weapons/" and ".wav") of the stock CS 1.6 weapons, written from memory; a missing file is skipped
+ typedef struct
+@@ -231,6 +243,30 @@ static void SV_CSPrecacheSounds (int id, const wpn_def_t *w, int slot)
+ 	}
+ }
+ 
++// dry fire and footstep sounds, which belong to no weapon
++static void SV_CSPrecacheCommon (void)
++{
++	static const char *const stepsets[2] = {"player/pl_step%d.wav", "player/pl_dirt%d.wav"};
++	char	file[MAX_QPATH];
++	int		set, i;
++
++	if (cs_wpnsound.value)
++	{
++		snd_dry[0] = SV_CSPrecacheSound ("weapons/dryfire_pistol.wav");
++		snd_dry[1] = SV_CSPrecacheSound ("weapons/dryfire_rifle.wav");
++	}
++	if (!cs_footsteps.value)
++		return;
++	for (set = 0; set < 2 && !nsteps; set++)
++		for (i = 1; i <= 4; i++)
++		{
++			sprintf (file, stepsets[set], i);
++			snd_step[nsteps] = SV_CSPrecacheSound (file);
++			if (snd_step[nsteps])
++				nsteps++;
++		}
++}
++
+ /*
+ ==================
+ SV_CSPrecache: called right before sv.state = ss_active.
+@@ -250,6 +286,11 @@ void SV_CSPrecache (void)
+ 	memset (snd_clipout, 0, sizeof(snd_clipout));
+ 	memset (snd_clipin, 0, sizeof(snd_clipin));
+ 	memset (snd_draw, 0, sizeof(snd_draw));
++	memset (snd_dry, 0, sizeof(snd_dry));
++	memset (snd_step, 0, sizeof(snd_step));
++	nsteps = 0;
++	for (id = 0; id < MAX_SCOREBOARD; id++)
++		slots[id].zoomkey = 0;		// the client clears its zoom on a new map
+ 	if (!cs_wpn.value)
+ 		return;
+ 	for (id = 1; id < WPN_MAXID; id++)
+@@ -290,6 +331,7 @@ void SV_CSPrecache (void)
+ 		viewmodel[id] = sv.model_precache[slot];
+ 		SV_CSPrecacheSounds (id, w, slot);
+ 	}
++	SV_CSPrecacheCommon ();
+ }
+ 
+ static void SV_CSSetViewModel (edict_t *ent, wslot_t *s)
+@@ -406,6 +448,44 @@ static void SV_CSSoundPending (edict_t *ent, wslot_t *s, float now)
+ 	s->npend = k;
+ }
+ 
++static void SV_CSDryFire (edict_t *ent, wslot_t *s, const wpn_def_t *w, float now)
++{
++	int		pistol;
++
++	if (now < s->drynext || now < s->p.nextattack)
++		return;
++	s->drynext = now + 0.3f;
++	pistol = (w->id == WPN_P228 || w->id == WPN_ELITE || w->id == WPN_FIVESEVEN ||
++			  w->id == WPN_USP || w->id == WPN_GLOCK18 || w->id == WPN_DEAGLE);
++	SV_CSPlay (ent, 1, snd_dry[pistol ? 0 : 1]);
++}
++
++// running on the ground (walking slower than 150 units/s and ducking are silent, as in CS)
++static void SV_CSFootstep (edict_t *ent, wslot_t *s, const wpn_input_t *in, float now)
++{
++	if (!cs_footsteps.value || !nsteps)
++		return;
++	if ((int)ent->v.movetype != MOVETYPE_WALK || !in->onground || in->ducking || in->speed2d < 150.0f)
++		return;
++	if (now < s->nextstep)
++		return;
++	s->nextstep = now + (in->speed2d >= 200.0f ? 0.3f : 0.4f);
++	s->stepidx = (s->stepidx + 1) % nsteps;
++	SV_StartSound (ent, 4, snd_step[s->stepidx], 128, 1.0f);		// CHAN_BODY, half volume
++}
++
++// what the client should zoom to for a weapon and zoom level (stock CS 1.6: AWP 40/10, other snipers 40/15, SG552 55)
++static int SV_CSZoomFov (int weapon, int level)
++{
++	if (level <= 0)
++		return 0;
++	if (weapon == WPN_SG552)
++		return 55;
++	if (weapon == WPN_AWP)
++		return level == 1 ? 40 : 10;
++	return level == 1 ? 40 : 15;
++}
++
+ float SV_CSWeaponMaxSpeed (int clientnum)
+ {
+ 	wslot_t	*s;
+@@ -494,6 +574,23 @@ static void SV_CSGunshotEffect (vec3_t pos)
+ 	MSG_WriteCoord (&sv.datagram, pos[2]);
+ }
+ 
++static void SV_CSDecalEffect (vec3_t pos, vec3_t normal)
++{
++	int		i, c;
++
++	if (sv.datagram.cursize > sv.datagram.maxsize - 24)
++		return;
++	MSG_WriteByte (&sv.datagram, svc_temp_entity);
++	MSG_WriteByte (&sv.datagram, TE_CSDECAL);
++	for (i = 0; i < 3; i++)
++		MSG_WriteCoord (&sv.datagram, pos[i]);
++	for (i = 0; i < 3; i++)
++	{
++		c = (int)(normal[i] * 127.0f);
++		MSG_WriteChar (&sv.datagram, c > 127 ? 127 : (c < -127 ? -127 : c));
++	}
++}
++
+ /*
+ ==================
+ One bullet: trace, damage what it hits, and for walls try to pass through (up to 4 walls).
+@@ -525,6 +622,8 @@ static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, ve
+ 		}
+ 
+ 		SV_CSGunshotEffect (tr.endpos);
++		if (tr.ent == sv.edicts)
++			SV_CSDecalEffect (tr.endpos, tr.plane.normal);		// bullet hole in the world
+ 		if (w->penetration <= 0)
+ 			break;
+ 		// find where the wall ends along the line
+@@ -547,8 +646,10 @@ static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, ve
+ static void SV_CSInitLoadout (edict_t *ent, wslot_t *s)
+ {
+ 	unsigned int seed = s->seed;
++	int zoomkey = s->zoomkey;
+ 
+ 	memset (s, 0, sizeof(*s));
++	s->zoomkey = zoomkey;		// what the client has is still what the client has
+ 	s->seed = seed ? seed : (unsigned int)(NUM_FOR_EDICT (ent) * 2654435761u + 1);
+ 	Wpn_Reset (&s->p);
+ 	Wpn_Give (&s->p, WPN_KNIFE);
+@@ -597,6 +698,7 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
+ 	in.ducking = ((int)ent->v.flags & PM_FL_DUCKING) != 0;
+ 	in.attack = s->attack;
+ 
++	SV_CSFootstep (ent, s, &in, now);
+ 	Wpn_Think (&s->p, now);
+ 	if (s->wantreload)
+ 	{
+@@ -604,7 +706,10 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
+ 		s->wantreload = 0;
+ 	}
+ 	if (in.attack && w->clipsize > 0 && s->p.clip[w->id] <= 0 && s->p.reloaddone <= 0)
+-		Wpn_Reload (&s->p, now);		// auto reload on an empty magazine
++	{
++		if (!Wpn_Reload (&s->p, now))	// auto reload on an empty magazine; nothing to load it with: click
++			SV_CSDryFire (ent, s, w, now);
++	}
+ 	if (s->p.reloaddone > 0 && !s->reloading)
+ 	{
+ 		SV_CSAnim (s, CSANIM_RELOAD);
+@@ -645,10 +750,34 @@ void SV_CSClientData (edict_t *ent)
+ 	wslot_t			*s;
+ 	const wpn_def_t	*w;
+ 
+-	if (!cs_wpn.value || n < 0 || n >= MAX_SCOREBOARD)
++	int				key = 0, fov = 0, overlay = 0;
++	client_t		*c;
++	char			cmd[48];
++
++	if (n < 0 || n >= MAX_SCOREBOARD)
+ 		return;
+ 	s = &slots[n];
+-	if (!s->init || ent->v.health <= 0)
++
++	// scope: tell the client when the zoom changed (dead or CS weapons off = no zoom)
++	if (cs_wpn.value && s->init && ent->v.health > 0 && s->p.scoped > 0)
++	{
++		key = s->p.weapon * 4 + s->p.scoped;
++		fov = SV_CSZoomFov (s->p.weapon, s->p.scoped);
++		overlay = s->p.weapon != WPN_SG552;		// the SG552 only zooms, no black mask
++	}
++	if (key != s->zoomkey)
++	{
++		c = &svs.clients[n];
++		if (c->active && c->message.cursize + 48 < c->message.maxsize)
++		{
++			sprintf (cmd, "cs_zoomfov %d;cs_zoomscope %d\n", fov, overlay);
++			MSG_WriteByte (&c->message, svc_stufftext);
++			MSG_WriteString (&c->message, cmd);
++			s->zoomkey = key;
++		}
++	}
++
++	if (!cs_wpn.value || !s->init || ent->v.health <= 0)
+ 		return;
+ 	w = Wpn_Def (s->p.weapon);
+ 	if (!w)
+@@ -777,6 +906,7 @@ void SV_CSWeaponInit (void)
+ {
+ 	Cvar_RegisterVariable (&cs_wpn);
+ 	Cvar_RegisterVariable (&cs_wpnsound);
++	Cvar_RegisterVariable (&cs_footsteps);
+ 	Cmd_AddCommand ("cs_give", CS_Give_f);
+ 	Cmd_AddCommand ("cs_use", CS_Use_f);
+ 	Cmd_AddCommand ("cs_reload", CS_Reload_f);
+diff --git a/cs16q/platform/in_sdl.c b/cs16q/platform/in_sdl.c
+index c5b4123..e1d3b75 100644
+--- a/cs16q/platform/in_sdl.c
++++ b/cs16q/platform/in_sdl.c
+@@ -241,7 +241,8 @@ void IN_Move (usercmd_t *cmd)
+ 	/* mouse */
+ 	if (relative_on && (mouse_dx || mouse_dy))
+ 	{
+-		float mx = mouse_dx * sensitivity.value, my = mouse_dy * sensitivity.value;
++		float sens = sensitivity.value * CSFX_SensScale ();	/* cs16q: slower while zoomed */
++		float mx = mouse_dx * sens, my = mouse_dy * sens;
+ 		cl.viewangles[YAW] -= m_yaw.value * mx;
+ 		if (in_mlook.state & 1) V_StopPitchDrift ();
+ 		if ((in_mlook.state & 1) && !(in_strafe.state & 1))
+diff --git a/cs16q/sources.cmake b/cs16q/sources.cmake
+index 2d84157..7f9ee84 100644
+--- a/cs16q/sources.cmake
++++ b/cs16q/sources.cmake
+@@ -15,6 +15,8 @@ set(CS16Q_PLATFORM
+   ${CMAKE_CURRENT_LIST_DIR}/platform/cd_null.c
+   # GoldSrc studio ("MDL") models: validator + engine glue
+   ${CMAKE_CURRENT_LIST_DIR}/engine/studio.c ${CMAKE_CURRENT_LIST_DIR}/engine/studio_pose.c ${CMAKE_CURRENT_LIST_DIR}/engine/studio_anim.c ${CMAKE_CURRENT_LIST_DIR}/engine/studio_draw.c ${CMAKE_CURRENT_LIST_DIR}/engine/gl_studio.c
++  # CS 1.6 client effects: scope overlay + zoom, bullet decals, muzzle flash glow
++  ${CMAKE_CURRENT_LIST_DIR}/engine/gl_csfx.c
+   # GoldSrc maps and textures: validators (no engine dependencies)
+   ${CMAKE_CURRENT_LIST_DIR}/engine/bsp30.c ${CMAKE_CURRENT_LIST_DIR}/engine/wad3.c
+   # CS 1.6 menu from GameMenu.res + language files

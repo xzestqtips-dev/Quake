@@ -25,6 +25,7 @@ which would otherwise `Sys_Error` on a studio entity).
 - `engine/sv_pm.c`      Quake server glue: fills `playermove_t` from the edict, traces through `SV_Move`, runs `PM_Move`, writes the result back, fires `SV_Impact` for touched entities
 - `engine/wpn_cs.[ch]`  CS 1.6 weapon rules: table of all 25 weapons (guns + knife), fire rate, semi/auto, magazine + reserve, reload, draw delay, scope, accuracy + spread per state (air / moving / standing / ducking), view punch, range falloff, hitgroup multipliers, armor absorption, simplified wall penetration. No engine dependencies
 - `engine/sv_wpn.c`     Quake server glue for the above (traces with `SV_Move`, damage through the progs' `T_Damage`, ammo on the HUD, commands, view model precache)
+- `engine/gl_csfx.c`    client effects: sniper scope (zoom FOV + black overlay + sensitivity scale), bullet hole decals, muzzle flash glow; textures are generated, no files needed. Hooks in `gl_screen.c`, `gl_rmain.c`, `gl_rmisc.c`, `gl_model.c`, `cl_tent.c`, `protocol.h` (`TE_CSDECAL`), `glquake.h`, `platform/in_sdl.c`, `gl_studio.c`
 - `tests/wpn_test.c`    weapon checks + 300k-step fuzz under ASAN/UBSan (also run by CI)
 - `tests/hull_test.c`   real `world.c` against a fake BSP: the 72 unit standing hull (stacked hull-1 slabs), ceilings, walls, startsolid (also run by CI)
 - `tests/pm_test.c`     movement checks against a fake floor/wall world (800 gravity, 45 unit jump, 320 max speed, 384 bunnyhop cap, duck hull and view height) + 300k-step fuzz under ASAN/UBSan (also run by CI)
@@ -177,7 +178,7 @@ hides `.button0` from the progs so QuakeC never fires its own weapons; `SV_ReadC
 - HUD: `.currentammo` = magazine, `.ammo_shells` = reserve, view punch in `.punchangle`.
 - View models: `cstrike/models/v_<weapon>.mdl` (`v_mp5.mdl` for the MP5; `cstrike/models/mdl/v_<weapon>.mdl` is tried too) are precached if the file exists. Run with `-game cstrike`.
 - View model animation: `SV_CSClientData` (called at the top of `SV_WriteClientdataToMessage`, after the progs ran, so QuakeC cannot overwrite it) sets `.weaponmodel`,
-  `.currentammo`, `.ammo_shells` and `.weaponframe`. For a CS weapon `.weaponframe` is a trigger code, `(counter << 2) | trigger` (0 draw, 1 fire, 2 reload); the counter
+  `.currentammo`, `.ammo_shells` and `.weaponframe`. For a CS weapon `.weaponframe` is a code: bit 7 silencer on, bits 6..3 event counter, bits 2..0 the event (0 draw, 1 fire, 2 reload, 3 shotgun finish, 4 silencer on, 5 silencer off, 6 shotgun start, 7 shell in); the counter
   moves on every event so a repeated trigger still changes the byte. `gl_studio.c` feeds it to the animation state machine (`R_DrawStudioModel`, cvar `studio_wpnproto 1`;
   0 = `.weaponframe` is a sequence number again). Draw plays when a weapon is taken out (a new model on the view entity), fire on each shot, reload when a reload starts.
   Early or illegal triggers follow the table in "Animation state machine" (no firing mid-reload, a short early shot is remembered). Holster is not sent: the model switches at once.
@@ -186,8 +187,26 @@ hides `.button0` from the progs so QuakeC never fires its own weapons; `SV_ReadC
   too, loose files only, by naming the sound `../sounds/weapons/<file>.wav`). A shot plays the weapon's fire sound (`ak47-1.wav`, `ak47-2.wav` alternate, names in `firesounds[]`,
   from memory) on CHAN_WEAPON. Reload plays `<weapon>_clipout.wav` / `<weapon>_clipin.wav` a third and two thirds into the reload, draw plays `<weapon>_deploy.wav`
   (`knife_deploy1.wav`), both on CHAN_ITEM, and only for a weapon whose view model has no 5004 event in a sequence labelled reload / draw, since `gl_studio.c` plays those
-  events itself. Dry fire, silenced / burst sounds, shell-by-shell shotgun reload sounds and the footsteps are not done. Not run: no sound files were available to test with.
-- Not done: the scope overlay / FOV, muzzle flash, bullet decals, shields,
-  grenades, C4, silencer / burst / glock mode switches, buy system, real shell-by-shell shotgun reload (approximated as reload time per missing shell), real material-based
+  events itself. Silenced fire sounds (`usp1.wav`, `m4a1-1.wav`) follow the silencer state; shell sounds (`<weapon>_insertshell.wav`, `_pump.wav`) play only where the model has no events of its own. Not run: no sound files were available to test with.
+- Footsteps and dry fire (`sv_wpn.c`): running (>= 150 units/s, on the ground, not ducking) plays `player/pl_step1-4.wav` (`pl_dirt1-4.wav` if those are missing) on CHAN_BODY at half
+  volume every 0.3-0.4 s (cvar `cs_footsteps`); there is no material lookup, every surface sounds the same, and no landing or ladder sounds. Pulling the trigger on an empty
+  magazine with no reserve plays `weapons/dryfire_pistol.wav` / `dryfire_rifle.wav` (cvar `cs_wpnsound`).
+- Scope: `Wpn_Scope` (`cs_scope`) changes the zoom; `SV_CSClientData` stuffs `cs_zoomfov <deg>;cs_zoomscope <0|1>` to the client when it changes (AWP 40 / 10, Scout / G3SG1 / SG550 40 / 15,
+  SG552 55 without the mask; the AUG has no scope in the weapon table). The client renders with that FOV, hides the view model, draws the black circle mask with a cross instead of the
+  crosshair, and scales mouse sensitivity by zoom FOV / `fov`. A new map resets it.
+- Bullet holes: a bullet that hits the world sends `TE_CSDECAL` (position + normal); the client keeps the last 256 as flat quads (cvar `cs_decals`). No decals on brush entities, no
+  exit holes on penetrated walls, not lit by the map.
+- Muzzle flash: the 5001 model event shows an additive glow at the model's attachment 0 for 0.06 s on the view model (cvar `cs_flash`), on top of the existing light. No sprite files,
+  no third-person flash. None of the client effects have been seen on a real screen.
+- Weapon modes (`cs_scope` is the secondary attack for every weapon): USP and M4A1 toggle the silencer (3.13 s / 2.0 s with no shooting; the M4A1 starts silenced; silenced USP does 30 instead of
+  34 damage, nothing else changes), Glock 18 and FAMAS toggle burst (3 shots 0.055 s apart, 0.5 s cooldown, needs a new trigger pull; the toggle prints the CS message). Shotguns (M3, XM1014)
+  reload like CS: start (0.55 s), one shell per insert (0.45 s / 0.30 s), then the pump (0.75 s); firing between shells interrupts the reload and keeps the shells loaded. The times and
+  damage numbers are from memory. `Wpn_Secondary`, `Wpn_BurstShot`, `Wpn_ShellTimes` in `wpn_cs.c` are covered by `tests/wpn_test.c`.
+- Animations for them (`studio_anim.c`): labels containing `unsil` form a second set (`idle_unsil`, `shoot1_unsil`, `draw_unsil`, ...) used while the silencer is off, with anything missing taken
+  from the plain set (in the stock USP and M4A1 models the plain sequences are the silenced ones). `add_silencer` / `detach_silencer` and `start_reload` / `insert` / `after_reload` are
+  found by label and played as one-shots (`Studio_AnimPlayRole`); a model without the shotgun ones shows its plain `reload`. The silencer body group is not switched (body groups other
+  than 0 are still not drawn), so the silencer mesh shows whatever body 0 has.
+- Not done: shields,
+  grenades, C4, buy system, real material-based
   penetration, drop / pick up of weapons. The glue is syntax-checked against the real WinQuake headers but has not been run with a real `progs.dat`:
   stock QuakeC may overwrite `.currentammo` / `.weaponmodel` after the hook.

@@ -678,6 +678,9 @@ void R_DrawViewModel (void)
 	if (cl.stats[STAT_HEALTH] <= 0)
 		return;
 
+	if (CSFX_ZoomFov ())	// cs16q: no gun while zoomed
+		return;
+
 	currententity = &cl.viewent;
 	if (!currententity->model)
 		return;
@@ -972,6 +975,8 @@ void R_RenderScene (void)
 	R_DrawEntitiesOnList ();
 
 	GL_DisableMultitexture();
+
+	CSFX_DrawDecals ();	// cs16q: bullet holes
 
 	R_RenderDlights ();
 

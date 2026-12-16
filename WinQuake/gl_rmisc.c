@@ -379,6 +379,8 @@ R_NewMap
 void R_NewMap (void)
 {
 	int		i;
+
+	CSFX_Reset ();		// cs16q: decals and zoom do not survive a new map
 	
 	for (i=0 ; i<256 ; i++)
 		d_lightstylevalue[i] = 264;		// normal light value

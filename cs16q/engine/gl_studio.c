@@ -262,8 +262,9 @@ static int				anim_gen[STUDIO_SLOTS];
 static int				reqframe[STUDIO_SLOTS];		/* last e->frame the game asked for */
 
 static cvar_t	studio_crossfade = {"studio_crossfade", "1"};	/* multiplies crossfade times; 0 = hard cuts */
-/* 1: the view model's e->frame (weaponframe) is a trigger code from sv_wpn.c, (counter << 2) | trigger with trigger
- * 0 draw, 1 fire, 2 reload, 3 holster; 0: it is a sequence number, as in QuakeC. */
+/* 1: the view model's e->frame (weaponframe) is a code from sv_wpn.c: bit 7 silencer on, bits 6..3 event counter, bits 2..0 the event:
+ * 0 draw, 1 fire, 2 reload, 3 shotgun finish, 4 silencer on, 5 silencer off, 6 shotgun start, 7 shell in.
+ * 0: it is a sequence number, as in QuakeC. */
 static cvar_t	studio_wpnproto = {"studio_wpnproto", "1"};
 
 static int Studio_Slot (entity_t *e)
@@ -274,6 +275,9 @@ static int Studio_Slot (entity_t *e)
 		return (int)(e - cl_entities);
 	return -1;
 }
+
+static float	flash_until;		/* view model muzzle flash glow (gl_csfx.c) shows until this client time */
+static int		flash_att;			/* attachment of the muzzle */
 
 /* model events: 5004 plays a sound, 5001 is the muzzle flash light. Others are ignored for now. */
 static void Studio_OnEvent (void *user, int event, const char *options)
@@ -301,6 +305,14 @@ static void Studio_OnEvent (void *user, int event, const char *options)
 		}
 		break;
 	case 5001:
+		if (e == &cl.viewent)
+		{
+			int	k = 0;
+
+			while (options[k] == ' ') k++;
+			flash_att = (options[k] >= '0' && options[k] <= '9') ? options[k] - '0' : 0;
+			flash_until = cl.time + 0.06f;
+		}
 		{
 			dlight_t	*dl = CL_AllocDlight (ent);
 			vec3_t		fv, rv, uv;
@@ -355,6 +367,36 @@ void R_StudioRestart (entity_t *e)
 		Studio_AnimRestart (a, cl.time);
 }
 
+/* the event of a view model frame code (bits 2..0, see studio_wpnproto): the right trigger or named sequence */
+static void Studio_WpnEvent (studio_anim_t *a, int code)
+{
+	switch (code)
+	{
+	case 0: case 1: case 2:
+		Studio_AnimTrigger (a, (studio_trigger_t)code, cl.time);
+		break;
+	case 3:
+		Studio_AnimPlayRole (a, SROLE_SHELL_END, cl.time);
+		break;
+	case 4:
+		Studio_AnimPlayRole (a, SROLE_ATTACH, cl.time);
+		break;
+	case 5:
+		Studio_AnimPlayRole (a, SROLE_DETACH, cl.time);
+		break;
+	case 6:
+		/* a model without the shotgun sequences still shows its plain reload */
+		if (Studio_AnimPlayRole (a, SROLE_SHELL_START, cl.time) == STRIG_REJECTED)
+			Studio_AnimTrigger (a, STRIG_RELOAD, cl.time);
+		break;
+	case 7:
+		Studio_AnimPlayRole (a, SROLE_SHELL_INSERT, cl.time);
+		break;
+	default:
+		break;
+	}
+}
+
 /* trig: 0 draw, 1 fire, 2 reload, 3 holster (studio_trigger_t) */
 void R_StudioTrigger (entity_t *e, int trig)
 {
@@ -394,17 +436,20 @@ void R_DrawStudioModel (entity_t *e)
 		a->fade_scale = studio_crossfade.value > 0 ? studio_crossfade.value : 0;
 		if (e == &cl.viewent && studio_wpnproto.value)
 		{
+			int code = (int)e->frame & 127;				/* without the silencer bit */
+
+			Studio_AnimSetUnsil (a, !((int)e->frame & 128));	/* before the event: it may pick the sequence */
 			if (reqframe[slot] < 0)						/* new model on the view entity: take it out */
 			{
-				reqframe[slot] = e->frame;
+				reqframe[slot] = code;
 				Studio_AnimTrigger (a, STRIG_DRAW, cl.time);
 				if (a->state == SA_NONE)				/* no draw sequence: just idle */
 					Studio_AnimPlaySeq (a, a->set.idle >= 0 ? a->set.idle : 0, cl.time);
 			}
-			else if (reqframe[slot] != e->frame)		/* the counter moved: a new event */
+			else if (reqframe[slot] != code)			/* the counter moved: a new event */
 			{
-				reqframe[slot] = e->frame;
-				Studio_AnimTrigger (a, (studio_trigger_t)(e->frame & 3), cl.time);
+				reqframe[slot] = code;
+				Studio_WpnEvent (a, code & 7);
 			}
 		}
 		else if (a->state == SA_NONE || reqframe[slot] != e->frame)
@@ -493,6 +538,28 @@ void R_DrawStudioModel (entity_t *e)
 	glTexEnvf (GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
 	glShadeModel (GL_FLAT);
 	glPopMatrix ();
+
+	/* muzzle flash glow at the model's muzzle attachment, in world space */
+	if (e == &cl.viewent && cl.time < flash_until)
+	{
+		const studiohdr_t			*h = STUDIO_HDR (s);
+		const mstudioattachment_t	*at;
+		vec3_t						p, wp;
+
+		VectorCopy (vec3_origin, p);
+		p[0] = 20;									/* no attachment: in front of the gun */
+		if (flash_att < h->numattachments)
+		{
+			at = (const mstudioattachment_t *)(s->data + h->attachmentindex) + flash_att;
+			if (at->bone >= 0 && at->bone < h->numbones)
+				for (i = 0; i < 3; i++)
+					p[i] = bones[at->bone][i][0] * at->org[0] + bones[at->bone][i][1] * at->org[1]
+						+ bones[at->bone][i][2] * at->org[2] + bones[at->bone][i][3];
+		}
+		for (i = 0; i < 3; i++)					/* model x forward, y left, z up */
+			wp[i] = e->origin[i] + fwd[i] * p[0] - right[i] * p[1] + up[i] * p[2];
+		CSFX_DrawFlash (wp, 6.0f + (float)(rand () & 3));
+	}
 }
 
 /* studio_info <models/x.mdl>: load a model and print what is in it */

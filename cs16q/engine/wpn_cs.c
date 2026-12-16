@@ -24,6 +24,29 @@ static const wpn_ammoinfo_t ammoinfo[AMMO_MAXTYPES] = {
 	{ 21, 800 }      /* 9mm */
 };
 
+/* shotgun reload phases (start, per shell, finish) and burst timing; approximations of the stock numbers */
+typedef struct { int id; float start, insert, end; } wpn_shell_t;
+static const wpn_shell_t shells[] = {
+	{ WPN_M3,     0.55f, 0.45f, 0.75f },
+	{ WPN_XM1014, 0.55f, 0.30f, 0.75f }
+};
+
+static const wpn_shell_t *shell_of(int id)
+{
+	int i;
+	for (i = 0; i < (int)(sizeof(shells) / sizeof(shells[0])); i++)
+		if (shells[i].id == id)
+			return &shells[i];
+	return 0;
+}
+
+#define BURST_SHOTS    3
+#define BURST_GAP      0.055f   /* between the shots of a burst */
+#define BURST_COOLDOWN 0.5f     /* after the last one */
+
+static int can_burst(int id) { return id == WPN_GLOCK18 || id == WPN_FAMAS; }
+static int can_silence(int id) { return id == WPN_USP || id == WPN_M4A1; }
+
 static const int ammo_default[AMMO_MAXTYPES] = { 0, 30, 90, 200, 90, 32, 100, 100, 35, 52, 120 };
 
 /* extra per-weapon fields kept next to the public table */
@@ -130,6 +153,7 @@ int Wpn_Give(wpn_player_t *p, int id)
 		return 0;
 	p->has[id] = 1;
 	p->clip[id] = w->clipsize;
+	p->mode[id] = id == WPN_M4A1 ? WPN_MODE_SILENCED : 0;     /* the M4A1 starts with the silencer on */
 	if (w->ammotype && p->ammo[w->ammotype] < ammo_default[w->ammotype])
 		p->ammo[w->ammotype] = w->maxammo < ammo_default[w->ammotype] ? w->maxammo : ammo_default[w->ammotype];
 	if (!p->weapon)
@@ -146,6 +170,9 @@ int Wpn_Select(wpn_player_t *p, int id, float now)
 		return 1;
 	p->weapon = id;
 	p->reloaddone = 0;
+	p->shell = 0;
+	p->burstleft = 0;
+	p->events = 0;
 	p->scoped = 0;
 	p->shotsfired = 0;
 	p->accuracy = 0;
@@ -179,28 +206,20 @@ float Wpn_Spread(const wpn_player_t *p, const wpn_input_t *in)
 	return s < 0 ? 0 : s;
 }
 
-int Wpn_PrimaryAttack(wpn_player_t *p, const wpn_input_t *in, float now, unsigned int *seed, wpn_shot_t *shot)
+static float mode_damage_scale(const wpn_player_t *p, int id)
 {
-	const wpn_row_t *r = row_of(p->weapon);
-	const wpn_def_t *w;
-	int held = p->firedown, i, k;
-	float spread, dt;
+	/* silenced USP 30 against 34 unsilenced; every other weapon's mode does not change its damage */
+	if (id == WPN_USP && (p->mode[id] & WPN_MODE_SILENCED))
+		return 30.0f / 34.0f;
+	return 1.0f;
+}
 
-	p->firedown = in->attack;
-	shot->count = 0;
-	shot->spread = 0;
-	if (!r || !in->attack)
-		return 0;
-	w = &r->d;
-	if (now < p->nextattack || p->reloaddone > 0)
-		return 0;
-	if (!w->automatic && held)
-		return 0;
-	if (w->clipsize > 0 && p->clip[w->id] <= 0)
-	{
-		p->nextattack = now + 0.2f; /* dry fire click */
-		return 0;
-	}
+/* builds the shot and updates accuracy, punch, ammo and the fire delay; the caller has decided that the weapon fires */
+static void fire_core(wpn_player_t *p, const wpn_row_t *r, const wpn_input_t *in, float now, unsigned int *seed, wpn_shot_t *shot)
+{
+	const wpn_def_t *w = &r->d;
+	int i, k;
+	float spread, dt;
 
 	/* accuracy before this shot decides its spread */
 	dt = now - p->lastfire;
@@ -213,6 +232,7 @@ int Wpn_PrimaryAttack(wpn_player_t *p, const wpn_input_t *in, float now, unsigne
 
 	shot->count = w->pellets > WPN_MAXPELLETS ? WPN_MAXPELLETS : w->pellets;
 	shot->spread = spread;
+	shot->dmgscale = mode_damage_scale(p, w->id);
 	for (i = 0; i < shot->count; i++)
 	{
 		float sx = spread * Wpn_RandSigned(seed), sy = spread * Wpn_RandSigned(seed);
@@ -254,6 +274,91 @@ int Wpn_PrimaryAttack(wpn_player_t *p, const wpn_input_t *in, float now, unsigne
 		p->clip[w->id]--;
 	p->lastfire = now;
 	p->nextattack = now + w->firedelay;
+}
+
+int Wpn_IsShotgun(const wpn_def_t *w)
+{
+	return w && w->pellets > 1 && shell_of(w->id) != 0;
+}
+
+void Wpn_ShellTimes(int id, float *start, float *insert, float *end)
+{
+	const wpn_shell_t *sh = shell_of(id);
+	*start = sh ? sh->start : 0;
+	*insert = sh ? sh->insert : 0;
+	*end = sh ? sh->end : 0;
+}
+
+int Wpn_PrimaryAttack(wpn_player_t *p, const wpn_input_t *in, float now, unsigned int *seed, wpn_shot_t *shot)
+{
+	const wpn_row_t *r = row_of(p->weapon);
+	const wpn_def_t *w;
+	int held = p->firedown, burst;
+
+	p->firedown = in->attack;
+	shot->count = 0;
+	shot->spread = 0;
+	shot->dmgscale = 1.0f;
+	if (!r || !in->attack)
+		return 0;
+	w = &r->d;
+	burst = can_burst(w->id) && (p->mode[w->id] & WPN_MODE_BURST);
+	if (now < p->nextattack || p->burstleft > 0)
+		return 0;
+	if (p->reloaddone > 0)
+	{
+		/* a shotgun can be fired between two shells; every other reload has to finish */
+		if (!(p->shell == 2 && p->clip[w->id] > 0))
+			return 0;
+	}
+	if ((!w->automatic || burst) && held)
+		return 0;
+	if (w->clipsize > 0 && p->clip[w->id] <= 0)
+	{
+		p->nextattack = now + 0.2f; /* dry fire click */
+		return 0;
+	}
+	if (p->shell)                   /* the shot ends the shell reload */
+	{
+		p->shell = 0;
+		p->reloaddone = 0;
+	}
+
+	fire_core(p, r, in, now, seed, shot);
+	if (burst)
+	{
+		p->burstleft = BURST_SHOTS - 1;
+		p->burstnext = now + BURST_GAP;
+		p->nextattack = p->burstnext;
+	}
+	return 1;
+}
+
+int Wpn_BurstShot(wpn_player_t *p, const wpn_input_t *in, float now, unsigned int *seed, wpn_shot_t *shot)
+{
+	const wpn_row_t *r = row_of(p->weapon);
+
+	shot->count = 0;
+	shot->spread = 0;
+	shot->dmgscale = 1.0f;
+	if (p->burstleft <= 0)
+		return 0;
+	if (!r || p->reloaddone > 0 || (r->d.clipsize > 0 && p->clip[r->d.id] <= 0))
+	{
+		p->burstleft = 0;           /* out of ammo, or a reload cut it short */
+		return 0;
+	}
+	if (now < p->burstnext)
+		return 0;
+	fire_core(p, r, in, now, seed, shot);
+	p->burstleft--;
+	if (p->burstleft > 0)
+	{
+		p->burstnext = now + BURST_GAP;
+		p->nextattack = p->burstnext;
+	}
+	else
+		p->nextattack = now + BURST_COOLDOWN;
 	return 1;
 }
 
@@ -264,9 +369,22 @@ int Wpn_Reload(wpn_player_t *p, float now)
 		return 0;
 	if (p->clip[w->id] >= w->clipsize || p->ammo[w->ammotype] <= 0)
 		return 0;
-	/* shotguns load one shell at a time: approximated as reloadtime per missing shell */
-	p->reloaddone = now + w->reloadtime * (w->pellets > 1 ? (float)(w->clipsize - p->clip[w->id]) : 1.0f);
-	p->nextattack = p->reloaddone;
+	p->burstleft = 0;
+	if (Wpn_IsShotgun(w))
+	{
+		/* start animation, then one shell per insert, then the pump; Wpn_Think moves through the phases */
+		const wpn_shell_t *sh = shell_of(w->id);
+		p->shell = 1;
+		p->shellnext = now + sh->start;
+		p->reloaddone = p->shellnext;
+		p->nextattack = p->shellnext;
+		p->events |= WPN_EV_SHELL_START;
+	}
+	else
+	{
+		p->reloaddone = now + w->reloadtime;
+		p->nextattack = p->reloaddone;
+	}
 	p->scoped = 0;
 	p->shotsfired = 0;
 	return 1;
@@ -276,11 +394,43 @@ void Wpn_Think(wpn_player_t *p, float now)
 {
 	const wpn_row_t *r = row_of(p->weapon);
 	const wpn_def_t *w;
-	int need, take;
+	const wpn_shell_t *sh;
+	int need, take, guard;
 	if (!r)
 		return;
 	w = &r->d;
-	if (p->reloaddone > 0 && now >= p->reloaddone)
+	sh = shell_of(w->id);
+	if (p->shell && !sh)
+		p->shell = 0;               /* cannot happen with a consistent player; do not get stuck */
+	for (guard = 0; p->shell && now >= p->shellnext && guard < 64; guard++)
+	{
+		if (p->shell == 3)          /* pump finished */
+		{
+			p->shell = 0;
+			p->reloaddone = 0;
+			p->accuracy = accuracy_start(r);
+			break;
+		}
+		/* phase 1 (start) or 2 (a shell went in) is over: next shell, or finish */
+		if (p->clip[w->id] < w->clipsize && p->ammo[w->ammotype] > 0)
+		{
+			p->clip[w->id]++;
+			p->ammo[w->ammotype]--;
+			p->shell = 2;
+			p->shellnext += sh->insert;
+			p->events |= WPN_EV_SHELL_INSERT;
+			p->reloaddone = p->shellnext;
+		}
+		else
+		{
+			p->shell = 3;
+			p->shellnext += sh->end;
+			p->events |= WPN_EV_SHELL_END;
+			p->reloaddone = p->shellnext;
+			p->nextattack = p->shellnext;
+		}
+	}
+	if (!p->shell && p->reloaddone > 0 && now >= p->reloaddone)
 	{
 		need = w->clipsize - p->clip[w->id];
 		take = need < p->ammo[w->ammotype] ? need : p->ammo[w->ammotype];
@@ -295,6 +445,41 @@ void Wpn_Think(wpn_player_t *p, float now)
 		p->shotsfired = 0;
 		p->accuracy = accuracy_start(r);
 	}
+}
+
+int Wpn_Secondary(wpn_player_t *p, float now)
+{
+	const wpn_def_t *w = Wpn_Def(p->weapon);
+	int id;
+
+	if (!w)
+		return WPN_SEC_NONE;
+	id = w->id;
+	if (w->scopedspeed > 0)
+	{
+		Wpn_Scope(p, now);
+		return WPN_SEC_SCOPE;
+	}
+	if (can_silence(id))
+	{
+		if (p->reloaddone > 0 || p->burstleft > 0 || now < p->nextattack)
+			return WPN_SEC_BUSY;
+		p->mode[id] ^= WPN_MODE_SILENCED;
+		p->events |= (p->mode[id] & WPN_MODE_SILENCED) ? WPN_EV_ATTACH : WPN_EV_DETACH;
+		p->nextattack = now + (id == WPN_USP ? 3.13f : 2.0f);   /* the animation: no shooting while the silencer goes on or off */
+		p->shotsfired = 0;
+		return WPN_SEC_SILENCER;
+	}
+	if (can_burst(id))
+	{
+		if (p->burstleft > 0 || p->reloaddone > 0)
+			return WPN_SEC_BUSY;
+		p->mode[id] ^= WPN_MODE_BURST;
+		if (now + 0.3f > p->nextattack)
+			p->nextattack = now + 0.3f;
+		return WPN_SEC_BURST;
+	}
+	return WPN_SEC_NONE;
 }
 
 int Wpn_Scope(wpn_player_t *p, float now)

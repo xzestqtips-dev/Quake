@@ -249,3 +249,15 @@ extern qboolean gl_mtexable;
 
 void GL_DisableMultitexture(void);
 void GL_EnableMultitexture(void);
+
+// cs16q: client effects (cs16q/engine/gl_csfx.c)
+void	CSFX_Init (void);
+void	CSFX_Reset (void);
+float	CSFX_ZoomFov (void);				// 0 = not zoomed
+float	CSFX_Fov (float base);
+int		CSFX_ScopeOverlay (void);
+float	CSFX_SensScale (void);
+void	CSFX_DrawScope (void);
+void	CSFX_AddDecal (vec3_t org, vec3_t normal);
+void	CSFX_DrawDecals (void);
+void	CSFX_DrawFlash (vec3_t pos, float size);

@@ -16,11 +16,18 @@
  * Reload (clip out / clip in) and draw sounds are played here only when the view model has no 5004 sound event in its
  * reload / draw sequences, because gl_studio.c already plays those; otherwise they would sound twice.  Cvar cs_wpnsound 0 = silent.
  *
+ * Dry fire (empty magazine, nothing to reload with) and footsteps (player/pl_step1-4.wav, or pl_dirt1-4.wav) are played here too.
+ * Scope: when the zoom of the weapon in hand changes, "cs_zoomfov <deg>;cs_zoomscope <0|1>" is stuffed to the client (gl_csfx.c).
+ * Bullets that hit the world also send TE_CSDECAL (position + normal) for bullet holes.
+ *
+ * Weapon modes: cs_scope (the secondary attack) also toggles the USP / M4A1 silencer and the Glock 18 / FAMAS burst; shotguns reload shell by shell
+ * (Wpn_Think events); .weaponframe carries the animation event for all of it, see SV_CSAnim.
+ *
  * Damage goes through the progs' T_Damage so kills, scores and pain sounds still work; CS armor is applied here
  * and Quake's own armor is switched off around the call.
  *
  * Cvar cs_wpn 0 returns the player to the progs' weapons.
- * Commands: cs_give <weapon>, cs_use <weapon>, cs_reload, cs_scope, cs_weapons
+ * Commands: cs_give <weapon>, cs_use <weapon>, cs_reload, cs_scope (secondary attack: zoom / silencer / burst), cs_weapons
  */
 #include "quakedef.h"
 #include "pm_cs.h"
@@ -29,6 +36,7 @@
 
 cvar_t	cs_wpn = {"cs_wpn", "1"};
 cvar_t	cs_wpnsound = {"cs_wpnsound", "1"};
+cvar_t	cs_footsteps = {"cs_footsteps", "1"};
 
 dfunction_t *ED_FindFunction (char *name);
 
@@ -42,7 +50,11 @@ typedef struct
 	int				lastweapon;
 	int				reloading;		// a reload was running at the end of the last frame
 	int				animctr;		// view model trigger counter (6 bits)
-	int				animframe;		// what goes out as .weaponframe: counter << 2 | trigger
+	int				animframe;		// counter << 3 | event; the silencer bit is added when it goes out as .weaponframe
+	int				zoomkey;		// weapon * 4 + zoom level last sent to the client, 0 = none
+	int				stepidx;
+	float			nextstep;
+	float			drynext;
 	int				sndalt;			// alternates between the fire sounds of a weapon
 	int				npend;			// timed sounds not yet played (clip out / clip in)
 	float			pendtime[2];
@@ -59,6 +71,12 @@ static char		*snd_fire[WPN_MAXID][2];
 static char		*snd_clipout[WPN_MAXID];
 static char		*snd_clipin[WPN_MAXID];
 static char		*snd_draw[WPN_MAXID];
+static char		*snd_firesil[WPN_MAXID][2];	// the same with the silencer on (USP, M4A1)
+static char		*snd_insert[WPN_MAXID];			// shotgun: a shell goes in
+static char		*snd_pump[WPN_MAXID];			// shotgun: the pump after the last shell
+static char		*snd_dry[2];			// dry fire: pistol, rifle
+static char		*snd_step[4];
+static int		nsteps;
 
 // fire sound files (without "weapons/" and ".wav") of the stock CS 1.6 weapons, written from memory; a missing file is skipped
 typedef struct
@@ -66,6 +84,13 @@ typedef struct
 	int			id;
 	const char	*fire[2];
 } wsnd_t;
+
+// fire sounds with the silencer on, also from memory
+static const wsnd_t	silsounds[] =
+{
+	{WPN_USP,		{"usp1",				"usp2"}},
+	{WPN_M4A1,		{"m4a1-1",			NULL}}
+};
 
 static const wsnd_t	firesounds[] =
 {
@@ -213,6 +238,34 @@ static void SV_CSPrecacheSounds (int id, const wpn_def_t *w, int slot)
 			}
 			break;
 		}
+	for (i = 0; i < (int)(sizeof(silsounds) / sizeof(silsounds[0])); i++)
+		if (silsounds[i].id == id)
+		{
+			n = 0;
+			for (k = 0; k < 2; k++)
+			{
+				if (!silsounds[i].fire[k])
+					continue;
+				sprintf (file, "weapons/%s.wav", silsounds[i].fire[k]);
+				snd_firesil[id][n] = SV_CSPrecacheSound (file);
+				if (snd_firesil[id][n])
+					n++;
+			}
+			break;
+		}
+	if (Wpn_IsShotgun (w))
+	{
+		if (!SV_CSModelHasSound (m, "insert"))
+		{
+			sprintf (file, "weapons/%s_insertshell.wav", base);
+			snd_insert[id] = SV_CSPrecacheSound (file);
+		}
+		if (!SV_CSModelHasSound (m, "after"))
+		{
+			sprintf (file, "weapons/%s_pump.wav", base);
+			snd_pump[id] = SV_CSPrecacheSound (file);
+		}
+	}
 	// the model's own events win: fall back to server side sounds only where the model has none
 	if (!SV_CSModelHasSound (m, "reload"))
 	{
@@ -229,6 +282,30 @@ static void SV_CSPrecacheSounds (int id, const wpn_def_t *w, int slot)
 			sprintf (file, "weapons/%s_deploy.wav", base);
 		snd_draw[id] = SV_CSPrecacheSound (file);
 	}
+}
+
+// dry fire and footstep sounds, which belong to no weapon
+static void SV_CSPrecacheCommon (void)
+{
+	static const char *const stepsets[2] = {"player/pl_step%d.wav", "player/pl_dirt%d.wav"};
+	char	file[MAX_QPATH];
+	int		set, i;
+
+	if (cs_wpnsound.value)
+	{
+		snd_dry[0] = SV_CSPrecacheSound ("weapons/dryfire_pistol.wav");
+		snd_dry[1] = SV_CSPrecacheSound ("weapons/dryfire_rifle.wav");
+	}
+	if (!cs_footsteps.value)
+		return;
+	for (set = 0; set < 2 && !nsteps; set++)
+		for (i = 1; i <= 4; i++)
+		{
+			sprintf (file, stepsets[set], i);
+			snd_step[nsteps] = SV_CSPrecacheSound (file);
+			if (snd_step[nsteps])
+				nsteps++;
+		}
 }
 
 /*
@@ -250,6 +327,14 @@ void SV_CSPrecache (void)
 	memset (snd_clipout, 0, sizeof(snd_clipout));
 	memset (snd_clipin, 0, sizeof(snd_clipin));
 	memset (snd_draw, 0, sizeof(snd_draw));
+	memset (snd_dry, 0, sizeof(snd_dry));
+	memset (snd_firesil, 0, sizeof(snd_firesil));
+	memset (snd_insert, 0, sizeof(snd_insert));
+	memset (snd_pump, 0, sizeof(snd_pump));
+	memset (snd_step, 0, sizeof(snd_step));
+	nsteps = 0;
+	for (id = 0; id < MAX_SCOREBOARD; id++)
+		slots[id].zoomkey = 0;		// the client clears its zoom on a new map
 	if (!cs_wpn.value)
 		return;
 	for (id = 1; id < WPN_MAXID; id++)
@@ -290,6 +375,7 @@ void SV_CSPrecache (void)
 		viewmodel[id] = sv.model_precache[slot];
 		SV_CSPrecacheSounds (id, w, slot);
 	}
+	SV_CSPrecacheCommon ();
 }
 
 static void SV_CSSetViewModel (edict_t *ent, wslot_t *s)
@@ -318,14 +404,20 @@ void SV_CSAttackInput (int clientnum, int attack)
 	slots[clientnum].attack = attack;
 }
 
-#define CSANIM_DRAW		0
-#define CSANIM_FIRE		1
-#define CSANIM_RELOAD	2
+// .weaponframe (one byte): bit 7 = silencer on, bits 6..3 event counter, bits 2..0 what happened.  gl_studio.c decodes it.
+#define CSANIM_DRAW			0
+#define CSANIM_FIRE			1
+#define CSANIM_RELOAD		2
+#define CSANIM_SHELL_END	3
+#define CSANIM_ATTACH		4
+#define CSANIM_DETACH		5
+#define CSANIM_SHELL_START	6
+#define CSANIM_SHELL_INSERT	7
 
 static void SV_CSAnim (wslot_t *s, int trig)
 {
-	s->animctr = (s->animctr + 1) & 63;
-	s->animframe = (s->animctr << 2) | (trig & 3);
+	s->animctr = (s->animctr + 1) & 15;
+	s->animframe = (s->animctr << 3) | (trig & 7);
 }
 
 /*
@@ -343,12 +435,23 @@ static void SV_CSSoundFire (edict_t *ent, wslot_t *s)
 {
 	int		id = s->p.weapon;
 	int		n;
+	char	**set;
 
-	if (id <= 0 || id >= WPN_MAXID || !snd_fire[id][0])
+	if (id <= 0 || id >= WPN_MAXID)
 		return;
-	n = snd_fire[id][1] ? 2 : 1;
+	set = snd_fire[id];
+	if (s->p.mode[id] & WPN_MODE_SILENCED)
+	{
+		if (snd_firesil[id][0])
+			set = snd_firesil[id];
+	}
+	else if (!snd_fire[id][0] && snd_firesil[id][0])
+		set = snd_firesil[id];		// only the silenced files exist: better than silence
+	if (!set[0])
+		return;
+	n = set[1] ? 2 : 1;
 	s->sndalt = (s->sndalt + 1) % n;
-	SV_CSPlay (ent, 1, snd_fire[id][s->sndalt]);
+	SV_CSPlay (ent, 1, set[s->sndalt]);
 }
 
 // a weapon was taken out: drop any timed sounds of the one before and play the draw sound
@@ -404,6 +507,44 @@ static void SV_CSSoundPending (edict_t *ent, wslot_t *s, float now)
 		}
 	}
 	s->npend = k;
+}
+
+static void SV_CSDryFire (edict_t *ent, wslot_t *s, const wpn_def_t *w, float now)
+{
+	int		pistol;
+
+	if (now < s->drynext || now < s->p.nextattack)
+		return;
+	s->drynext = now + 0.3f;
+	pistol = (w->id == WPN_P228 || w->id == WPN_ELITE || w->id == WPN_FIVESEVEN ||
+			  w->id == WPN_USP || w->id == WPN_GLOCK18 || w->id == WPN_DEAGLE);
+	SV_CSPlay (ent, 1, snd_dry[pistol ? 0 : 1]);
+}
+
+// running on the ground (walking slower than 150 units/s and ducking are silent, as in CS)
+static void SV_CSFootstep (edict_t *ent, wslot_t *s, const wpn_input_t *in, float now)
+{
+	if (!cs_footsteps.value || !nsteps)
+		return;
+	if ((int)ent->v.movetype != MOVETYPE_WALK || !in->onground || in->ducking || in->speed2d < 150.0f)
+		return;
+	if (now < s->nextstep)
+		return;
+	s->nextstep = now + (in->speed2d >= 200.0f ? 0.3f : 0.4f);
+	s->stepidx = (s->stepidx + 1) % nsteps;
+	SV_StartSound (ent, 4, snd_step[s->stepidx], 128, 1.0f);		// CHAN_BODY, half volume
+}
+
+// what the client should zoom to for a weapon and zoom level (stock CS 1.6: AWP 40/10, other snipers 40/15, SG552 55)
+static int SV_CSZoomFov (int weapon, int level)
+{
+	if (level <= 0)
+		return 0;
+	if (weapon == WPN_SG552)
+		return 55;
+	if (weapon == WPN_AWP)
+		return level == 1 ? 40 : 10;
+	return level == 1 ? 40 : 15;
 }
 
 float SV_CSWeaponMaxSpeed (int clientnum)
@@ -494,12 +635,29 @@ static void SV_CSGunshotEffect (vec3_t pos)
 	MSG_WriteCoord (&sv.datagram, pos[2]);
 }
 
+static void SV_CSDecalEffect (vec3_t pos, vec3_t normal)
+{
+	int		i, c;
+
+	if (sv.datagram.cursize > sv.datagram.maxsize - 24)
+		return;
+	MSG_WriteByte (&sv.datagram, svc_temp_entity);
+	MSG_WriteByte (&sv.datagram, TE_CSDECAL);
+	for (i = 0; i < 3; i++)
+		MSG_WriteCoord (&sv.datagram, pos[i]);
+	for (i = 0; i < 3; i++)
+	{
+		c = (int)(normal[i] * 127.0f);
+		MSG_WriteChar (&sv.datagram, c > 127 ? 127 : (c < -127 ? -127 : c));
+	}
+}
+
 /*
 ==================
 One bullet: trace, damage what it hits, and for walls try to pass through (up to 4 walls).
 ==================
 */
-static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, vec3_t dir)
+static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, vec3_t dir, float dmgscale)
 {
 	float	power = 1.0f, travelled = 0, left;
 	int		walls, step;
@@ -520,11 +678,13 @@ static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, ve
 
 		if (tr.ent && tr.ent != sv.edicts && tr.ent->v.takedamage)
 		{
-			SV_CSDamageEntity (attacker, tr.ent, w, travelled, power, tr.endpos);
+			SV_CSDamageEntity (attacker, tr.ent, w, travelled, power * dmgscale, tr.endpos);
 			break;			// bullets stop in bodies
 		}
 
 		SV_CSGunshotEffect (tr.endpos);
+		if (tr.ent == sv.edicts)
+			SV_CSDecalEffect (tr.endpos, tr.plane.normal);		// bullet hole in the world
 		if (w->penetration <= 0)
 			break;
 		// find where the wall ends along the line
@@ -544,11 +704,57 @@ static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, ve
 	}
 }
 
+// one shot of a trigger pull or a burst: bullets, punch, animation, sound
+static void SV_CSFireShot (edict_t *ent, wslot_t *s, const wpn_def_t *w, const wpn_shot_t *shot)
+{
+	vec3_t	start;
+	int		i;
+
+	VectorAdd (ent->v.origin, ent->v.view_ofs, start);
+	for (i = 0; i < shot->count; i++)
+		SV_CSBullet (ent, w, start, (float *)shot->dir[i], shot->dmgscale);
+	ent->v.punchangle[0] = s->p.punch[0];
+	ent->v.punchangle[1] = s->p.punch[1];
+	SV_CSAnim (s, CSANIM_FIRE);
+	SV_CSSoundFire (ent, s);
+}
+
+// turns the next pending weapon event (silencer, shotgun phases) into an animation trigger and a sound; one per frame
+static void SV_CSDispatchEvent (edict_t *ent, wslot_t *s)
+{
+	unsigned int	ev = s->p.events, bit;
+	int				id = s->p.weapon;
+
+	if (!ev)
+		return;
+	bit = ev & (~ev + 1u);			// lowest set bit
+	s->p.events &= ~bit;
+	switch (bit)
+	{
+	case WPN_EV_ATTACH:		SV_CSAnim (s, CSANIM_ATTACH);		break;
+	case WPN_EV_DETACH:		SV_CSAnim (s, CSANIM_DETACH);		break;
+	case WPN_EV_SHELL_START:	SV_CSAnim (s, CSANIM_SHELL_START);	break;
+	case WPN_EV_SHELL_INSERT:
+		SV_CSAnim (s, CSANIM_SHELL_INSERT);
+		if (id > 0 && id < WPN_MAXID)
+			SV_CSPlay (ent, 3, snd_insert[id]);
+		break;
+	case WPN_EV_SHELL_END:
+		SV_CSAnim (s, CSANIM_SHELL_END);
+		if (id > 0 && id < WPN_MAXID)
+			SV_CSPlay (ent, 3, snd_pump[id]);
+		break;
+	default:							break;
+	}
+}
+
 static void SV_CSInitLoadout (edict_t *ent, wslot_t *s)
 {
 	unsigned int seed = s->seed;
+	int zoomkey = s->zoomkey;
 
 	memset (s, 0, sizeof(*s));
+	s->zoomkey = zoomkey;		// what the client has is still what the client has
 	s->seed = seed ? seed : (unsigned int)(NUM_FOR_EDICT (ent) * 2654435761u + 1);
 	Wpn_Reset (&s->p);
 	Wpn_Give (&s->p, WPN_KNIFE);
@@ -567,9 +773,7 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
 	const wpn_def_t	*w;
 	wpn_input_t		in;
 	wpn_shot_t		shot;
-	vec3_t			start;
 	float			now;
-	int				i;
 
 	if (!cs_wpn.value || clientnum < 0 || clientnum >= MAX_SCOREBOARD)
 		return;
@@ -597,6 +801,7 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
 	in.ducking = ((int)ent->v.flags & PM_FL_DUCKING) != 0;
 	in.attack = s->attack;
 
+	SV_CSFootstep (ent, s, &in, now);
 	Wpn_Think (&s->p, now);
 	if (s->wantreload)
 	{
@@ -604,25 +809,24 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
 		s->wantreload = 0;
 	}
 	if (in.attack && w->clipsize > 0 && s->p.clip[w->id] <= 0 && s->p.reloaddone <= 0)
-		Wpn_Reload (&s->p, now);		// auto reload on an empty magazine
-	if (s->p.reloaddone > 0 && !s->reloading)
+	{
+		if (!Wpn_Reload (&s->p, now))	// auto reload on an empty magazine; nothing to load it with: click
+			SV_CSDryFire (ent, s, w, now);
+	}
+	// shotguns announce their reload phases as events; every other weapon has one reload animation
+	if (s->p.reloaddone > 0 && !s->reloading && !Wpn_IsShotgun (w))
 	{
 		SV_CSAnim (s, CSANIM_RELOAD);
 		SV_CSSoundReload (s, now);
 	}
 	s->reloading = s->p.reloaddone > 0;
 	SV_CSSoundPending (ent, s, now);
+	SV_CSDispatchEvent (ent, s);		// a shot below overrides the animation of an event of the same frame
 
-	if (Wpn_PrimaryAttack (&s->p, &in, now, &s->seed, &shot))
-	{
-		VectorAdd (ent->v.origin, ent->v.view_ofs, start);
-		for (i = 0; i < shot.count; i++)
-			SV_CSBullet (ent, w, start, shot.dir[i]);
-		ent->v.punchangle[0] = s->p.punch[0];
-		ent->v.punchangle[1] = s->p.punch[1];
-		SV_CSAnim (s, CSANIM_FIRE);
-		SV_CSSoundFire (ent, s);
-	}
+	if (Wpn_BurstShot (&s->p, &in, now, &s->seed, &shot))
+		SV_CSFireShot (ent, s, w, &shot);
+	else if (Wpn_PrimaryAttack (&s->p, &in, now, &s->seed, &shot))
+		SV_CSFireShot (ent, s, w, &shot);
 
 	if (s->lastweapon != s->p.weapon)
 	{
@@ -645,10 +849,34 @@ void SV_CSClientData (edict_t *ent)
 	wslot_t			*s;
 	const wpn_def_t	*w;
 
-	if (!cs_wpn.value || n < 0 || n >= MAX_SCOREBOARD)
+	int				key = 0, fov = 0, overlay = 0;
+	client_t		*c;
+	char			cmd[48];
+
+	if (n < 0 || n >= MAX_SCOREBOARD)
 		return;
 	s = &slots[n];
-	if (!s->init || ent->v.health <= 0)
+
+	// scope: tell the client when the zoom changed (dead or CS weapons off = no zoom)
+	if (cs_wpn.value && s->init && ent->v.health > 0 && s->p.scoped > 0)
+	{
+		key = s->p.weapon * 4 + s->p.scoped;
+		fov = SV_CSZoomFov (s->p.weapon, s->p.scoped);
+		overlay = s->p.weapon != WPN_SG552;		// the SG552 only zooms, no black mask
+	}
+	if (key != s->zoomkey)
+	{
+		c = &svs.clients[n];
+		if (c->active && c->message.cursize + 48 < c->message.maxsize)
+		{
+			sprintf (cmd, "cs_zoomfov %d;cs_zoomscope %d\n", fov, overlay);
+			MSG_WriteByte (&c->message, svc_stufftext);
+			MSG_WriteString (&c->message, cmd);
+			s->zoomkey = key;
+		}
+	}
+
+	if (!cs_wpn.value || !s->init || ent->v.health <= 0)
 		return;
 	w = Wpn_Def (s->p.weapon);
 	if (!w)
@@ -656,7 +884,8 @@ void SV_CSClientData (edict_t *ent)
 
 	SV_CSSetViewModel (ent, s);
 	// with a view model the frame byte is the animation trigger; without one nothing is drawn anyway
-	ent->v.weaponframe = viewmodel[s->p.weapon] ? s->animframe : 0;
+	ent->v.weaponframe = viewmodel[s->p.weapon] ?
+			s->animframe | ((s->p.mode[s->p.weapon] & WPN_MODE_SILENCED) ? 128 : 0) : 0;
 	if (w->clipsize <= 0)
 	{
 		ent->v.currentammo = 0;
@@ -755,9 +984,19 @@ static void CS_Reload_f (void)
 static void CS_Scope_f (void)
 {
 	wslot_t	*s = SV_CSCmdSlot ();
+	int		r, id;
 
-	if (s)
-		Wpn_Scope (&s->p, (float)sv.time);
+	if (!s)
+		return;
+	id = s->p.weapon;
+	r = Wpn_Secondary (&s->p, (float)sv.time);	// zoom, silencer or burst, whatever the weapon in hand has
+	if (r == WPN_SEC_BURST)
+	{
+		if (s->p.mode[id] & WPN_MODE_BURST)
+			SV_ClientPrintf ("Switched to Burst-Fire mode\n");
+		else
+			SV_ClientPrintf (id == WPN_FAMAS ? "Switched to Full Auto mode\n" : "Switched to Semi-Auto mode\n");
+	}
 }
 
 static void CS_Weapons_f (void)
@@ -777,6 +1016,7 @@ void SV_CSWeaponInit (void)
 {
 	Cvar_RegisterVariable (&cs_wpn);
 	Cvar_RegisterVariable (&cs_wpnsound);
+	Cvar_RegisterVariable (&cs_footsteps);
 	Cmd_AddCommand ("cs_give", CS_Give_f);
 	Cmd_AddCommand ("cs_use", CS_Use_f);
 	Cmd_AddCommand ("cs_reload", CS_Reload_f);

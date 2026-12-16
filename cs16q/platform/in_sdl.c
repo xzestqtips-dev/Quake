@@ -241,7 +241,8 @@ void IN_Move (usercmd_t *cmd)
 	/* mouse */
 	if (relative_on && (mouse_dx || mouse_dy))
 	{
-		float mx = mouse_dx * sensitivity.value, my = mouse_dy * sensitivity.value;
+		float sens = sensitivity.value * CSFX_SensScale ();	/* cs16q: slower while zoomed */
+		float mx = mouse_dx * sens, my = mouse_dy * sens;
 		cl.viewangles[YAW] -= m_yaw.value * mx;
 		if (in_mlook.state & 1) V_StopPitchDrift ();
 		if ((in_mlook.state & 1) && !(in_strafe.state & 1))

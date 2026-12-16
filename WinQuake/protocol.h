@@ -159,6 +159,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 // PGM 01/21/97 
 #define TE_BEAM				13
+#define TE_CSDECAL			30	// cs16q: bullet hole: coord pos[3], char normal[3] (/127)
 // PGM 01/21/97 
 
 #ifdef QUAKE2

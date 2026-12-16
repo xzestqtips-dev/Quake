@@ -110,7 +110,22 @@ typedef struct wpn_player_s
 	int   scoped;                      /* 0 none, 1 first zoom, 2 second zoom */
 	int   firedown;                    /* attack held on the previous call (semi-auto lockout) */
 	float punch[2];                    /* view punch pitch, yaw produced by the last shot */
+	int   mode[WPN_MAXID];             /* WPN_MODE_ bits per weapon (silencer on, burst on) */
+	int   shell;                       /* shotgun reload phase: 0 none, 1 start, 2 inserting, 3 ending */
+	float shellnext;                   /* server time the current shell phase ends */
+	int   burstleft;                   /* shots still to come in the running burst */
+	float burstnext;                   /* server time of the next burst shot */
+	unsigned int events;               /* WPN_EV_ bits for the game to turn into animations; it clears the ones it handled */
 } wpn_player_t;
+
+#define WPN_MODE_SILENCED  1           /* USP, M4A1 */
+#define WPN_MODE_BURST     2           /* Glock 18, FAMAS */
+
+#define WPN_EV_ATTACH        1         /* silencer screwed on */
+#define WPN_EV_DETACH        2
+#define WPN_EV_SHELL_START   4         /* shotgun reload: start, one shell in, finished */
+#define WPN_EV_SHELL_INSERT  8
+#define WPN_EV_SHELL_END     16
 
 /* what a shot produces: aim directions (unit vectors) for the game to trace */
 #define WPN_MAXPELLETS 9
@@ -119,6 +134,7 @@ typedef struct wpn_shot_s
 	int   count;
 	float dir[WPN_MAXPELLETS][3];
 	float spread;
+	float dmgscale;                    /* damage factor of the weapon's current mode (silenced USP 30/34), 1.0 otherwise */
 } wpn_shot_t;
 
 typedef struct wpn_input_s
@@ -150,6 +166,20 @@ int   Wpn_Reload(wpn_player_t *p, float now);
 void  Wpn_Think(wpn_player_t *p, float now);
 /* secondary: toggles scope on scoped weapons. Returns the new zoom level, -1 if the weapon has no scope. */
 int   Wpn_Scope(wpn_player_t *p, float now);
+/* what the secondary attack button does for the current weapon */
+#define WPN_SEC_NONE      0            /* nothing */
+#define WPN_SEC_SCOPE     1            /* zoom level changed (p->scoped) */
+#define WPN_SEC_SILENCER  2            /* USP / M4A1: silencer toggled, p->mode, WPN_EV_ATTACH or WPN_EV_DETACH set */
+#define WPN_SEC_BURST     3            /* Glock 18 / FAMAS: burst mode toggled, p->mode */
+#define WPN_SEC_BUSY      4            /* the weapon has one, but not right now (reloading, firing, drawing) */
+int   Wpn_Secondary(wpn_player_t *p, float now);
+/* call every frame before Wpn_PrimaryAttack: fires the rest of a burst (1 = shot filled). */
+int   Wpn_BurstShot(wpn_player_t *p, const wpn_input_t *in, float now, unsigned int *seed, wpn_shot_t *shot);
+/* shotguns (pellets > 1) reload one shell at a time; firing between shells interrupts the reload. */
+int   Wpn_IsShotgun(const wpn_def_t *w);
+/* shell reload times in seconds: start, per shell, finish. 0 for weapons that do not reload that way. */
+void  Wpn_ShellTimes(int id, float *start, float *insert, float *end);
+
 /* movement speed limit for the current weapon, for pm.clientmaxspeed (0 = none) */
 float Wpn_MaxSpeed(const wpn_player_t *p);
 

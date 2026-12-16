@@ -1,0 +1,1353 @@
+diff --git a/cs16q/README.md b/cs16q/README.md
+index 5fb0dc5..fa70240 100644
+--- a/cs16q/README.md
++++ b/cs16q/README.md
+@@ -178,7 +178,7 @@ hides `.button0` from the progs so QuakeC never fires its own weapons; `SV_ReadC
+ - HUD: `.currentammo` = magazine, `.ammo_shells` = reserve, view punch in `.punchangle`.
+ - View models: `cstrike/models/v_<weapon>.mdl` (`v_mp5.mdl` for the MP5; `cstrike/models/mdl/v_<weapon>.mdl` is tried too) are precached if the file exists. Run with `-game cstrike`.
+ - View model animation: `SV_CSClientData` (called at the top of `SV_WriteClientdataToMessage`, after the progs ran, so QuakeC cannot overwrite it) sets `.weaponmodel`,
+-  `.currentammo`, `.ammo_shells` and `.weaponframe`. For a CS weapon `.weaponframe` is a trigger code, `(counter << 2) | trigger` (0 draw, 1 fire, 2 reload); the counter
++  `.currentammo`, `.ammo_shells` and `.weaponframe`. For a CS weapon `.weaponframe` is a code: bit 7 silencer on, bits 6..3 event counter, bits 2..0 the event (0 draw, 1 fire, 2 reload, 3 shotgun finish, 4 silencer on, 5 silencer off, 6 shotgun start, 7 shell in); the counter
+   moves on every event so a repeated trigger still changes the byte. `gl_studio.c` feeds it to the animation state machine (`R_DrawStudioModel`, cvar `studio_wpnproto 1`;
+   0 = `.weaponframe` is a sequence number again). Draw plays when a weapon is taken out (a new model on the view entity), fire on each shot, reload when a reload starts.
+   Early or illegal triggers follow the table in "Animation state machine" (no firing mid-reload, a short early shot is remembered). Holster is not sent: the model switches at once.
+@@ -187,7 +187,7 @@ hides `.button0` from the progs so QuakeC never fires its own weapons; `SV_ReadC
+   too, loose files only, by naming the sound `../sounds/weapons/<file>.wav`). A shot plays the weapon's fire sound (`ak47-1.wav`, `ak47-2.wav` alternate, names in `firesounds[]`,
+   from memory) on CHAN_WEAPON. Reload plays `<weapon>_clipout.wav` / `<weapon>_clipin.wav` a third and two thirds into the reload, draw plays `<weapon>_deploy.wav`
+   (`knife_deploy1.wav`), both on CHAN_ITEM, and only for a weapon whose view model has no 5004 event in a sequence labelled reload / draw, since `gl_studio.c` plays those
+-  events itself. Silenced / burst sounds and shell-by-shell shotgun reload sounds are not done. Not run: no sound files were available to test with.
++  events itself. Silenced fire sounds (`usp1.wav`, `m4a1-1.wav`) follow the silencer state; shell sounds (`<weapon>_insertshell.wav`, `_pump.wav`) play only where the model has no events of its own. Not run: no sound files were available to test with.
+ - Footsteps and dry fire (`sv_wpn.c`): running (>= 150 units/s, on the ground, not ducking) plays `player/pl_step1-4.wav` (`pl_dirt1-4.wav` if those are missing) on CHAN_BODY at half
+   volume every 0.3-0.4 s (cvar `cs_footsteps`); there is no material lookup, every surface sounds the same, and no landing or ladder sounds. Pulling the trigger on an empty
+   magazine with no reserve plays `weapons/dryfire_pistol.wav` / `dryfire_rifle.wav` (cvar `cs_wpnsound`).
+@@ -198,7 +198,15 @@ hides `.button0` from the progs so QuakeC never fires its own weapons; `SV_ReadC
+   exit holes on penetrated walls, not lit by the map.
+ - Muzzle flash: the 5001 model event shows an additive glow at the model's attachment 0 for 0.06 s on the view model (cvar `cs_flash`), on top of the existing light. No sprite files,
+   no third-person flash. None of the client effects have been seen on a real screen.
++- Weapon modes (`cs_scope` is the secondary attack for every weapon): USP and M4A1 toggle the silencer (3.13 s / 2.0 s with no shooting; the M4A1 starts silenced; silenced USP does 30 instead of
++  34 damage, nothing else changes), Glock 18 and FAMAS toggle burst (3 shots 0.055 s apart, 0.5 s cooldown, needs a new trigger pull; the toggle prints the CS message). Shotguns (M3, XM1014)
++  reload like CS: start (0.55 s), one shell per insert (0.45 s / 0.30 s), then the pump (0.75 s); firing between shells interrupts the reload and keeps the shells loaded. The times and
++  damage numbers are from memory. `Wpn_Secondary`, `Wpn_BurstShot`, `Wpn_ShellTimes` in `wpn_cs.c` are covered by `tests/wpn_test.c`.
++- Animations for them (`studio_anim.c`): labels containing `unsil` form a second set (`idle_unsil`, `shoot1_unsil`, `draw_unsil`, ...) used while the silencer is off, with anything missing taken
++  from the plain set (in the stock USP and M4A1 models the plain sequences are the silenced ones). `add_silencer` / `detach_silencer` and `start_reload` / `insert` / `after_reload` are
++  found by label and played as one-shots (`Studio_AnimPlayRole`); a model without the shotgun ones shows its plain `reload`. The silencer body group is not switched (body groups other
++  than 0 are still not drawn), so the silencer mesh shows whatever body 0 has.
+ - Not done: shields,
+-  grenades, C4, silencer / burst / glock mode switches, buy system, real shell-by-shell shotgun reload (approximated as reload time per missing shell), real material-based
++  grenades, C4, buy system, real material-based
+   penetration, drop / pick up of weapons. The glue is syntax-checked against the real WinQuake headers but has not been run with a real `progs.dat`:
+   stock QuakeC may overwrite `.currentammo` / `.weaponmodel` after the hook.
+diff --git a/cs16q/engine/gl_studio.c b/cs16q/engine/gl_studio.c
+index 223e043..ca34b9f 100644
+--- a/cs16q/engine/gl_studio.c
++++ b/cs16q/engine/gl_studio.c
+@@ -262,8 +262,9 @@ static int				anim_gen[STUDIO_SLOTS];
+ static int				reqframe[STUDIO_SLOTS];		/* last e->frame the game asked for */
+ 
+ static cvar_t	studio_crossfade = {"studio_crossfade", "1"};	/* multiplies crossfade times; 0 = hard cuts */
+-/* 1: the view model's e->frame (weaponframe) is a trigger code from sv_wpn.c, (counter << 2) | trigger with trigger
+- * 0 draw, 1 fire, 2 reload, 3 holster; 0: it is a sequence number, as in QuakeC. */
++/* 1: the view model's e->frame (weaponframe) is a code from sv_wpn.c: bit 7 silencer on, bits 6..3 event counter, bits 2..0 the event:
++ * 0 draw, 1 fire, 2 reload, 3 shotgun finish, 4 silencer on, 5 silencer off, 6 shotgun start, 7 shell in.
++ * 0: it is a sequence number, as in QuakeC. */
+ static cvar_t	studio_wpnproto = {"studio_wpnproto", "1"};
+ 
+ static int Studio_Slot (entity_t *e)
+@@ -366,6 +367,36 @@ void R_StudioRestart (entity_t *e)
+ 		Studio_AnimRestart (a, cl.time);
+ }
+ 
++/* the event of a view model frame code (bits 2..0, see studio_wpnproto): the right trigger or named sequence */
++static void Studio_WpnEvent (studio_anim_t *a, int code)
++{
++	switch (code)
++	{
++	case 0: case 1: case 2:
++		Studio_AnimTrigger (a, (studio_trigger_t)code, cl.time);
++		break;
++	case 3:
++		Studio_AnimPlayRole (a, SROLE_SHELL_END, cl.time);
++		break;
++	case 4:
++		Studio_AnimPlayRole (a, SROLE_ATTACH, cl.time);
++		break;
++	case 5:
++		Studio_AnimPlayRole (a, SROLE_DETACH, cl.time);
++		break;
++	case 6:
++		/* a model without the shotgun sequences still shows its plain reload */
++		if (Studio_AnimPlayRole (a, SROLE_SHELL_START, cl.time) == STRIG_REJECTED)
++			Studio_AnimTrigger (a, STRIG_RELOAD, cl.time);
++		break;
++	case 7:
++		Studio_AnimPlayRole (a, SROLE_SHELL_INSERT, cl.time);
++		break;
++	default:
++		break;
++	}
++}
++
+ /* trig: 0 draw, 1 fire, 2 reload, 3 holster (studio_trigger_t) */
+ void R_StudioTrigger (entity_t *e, int trig)
+ {
+@@ -405,17 +436,20 @@ void R_DrawStudioModel (entity_t *e)
+ 		a->fade_scale = studio_crossfade.value > 0 ? studio_crossfade.value : 0;
+ 		if (e == &cl.viewent && studio_wpnproto.value)
+ 		{
++			int code = (int)e->frame & 127;				/* without the silencer bit */
++
++			Studio_AnimSetUnsil (a, !((int)e->frame & 128));	/* before the event: it may pick the sequence */
+ 			if (reqframe[slot] < 0)						/* new model on the view entity: take it out */
+ 			{
+-				reqframe[slot] = e->frame;
++				reqframe[slot] = code;
+ 				Studio_AnimTrigger (a, STRIG_DRAW, cl.time);
+ 				if (a->state == SA_NONE)				/* no draw sequence: just idle */
+ 					Studio_AnimPlaySeq (a, a->set.idle >= 0 ? a->set.idle : 0, cl.time);
+ 			}
+-			else if (reqframe[slot] != e->frame)		/* the counter moved: a new event */
++			else if (reqframe[slot] != code)			/* the counter moved: a new event */
+ 			{
+-				reqframe[slot] = e->frame;
+-				Studio_AnimTrigger (a, (studio_trigger_t)(e->frame & 3), cl.time);
++				reqframe[slot] = code;
++				Studio_WpnEvent (a, code & 7);
+ 			}
+ 		}
+ 		else if (a->state == SA_NONE || reqframe[slot] != e->frame)
+diff --git a/cs16q/engine/studio_anim.c b/cs16q/engine/studio_anim.c
+index fd12ba2..c52726d 100644
+--- a/cs16q/engine/studio_anim.c
++++ b/cs16q/engine/studio_anim.c
+@@ -25,34 +25,66 @@ static int label_has (const char *label, const char *word)
+ 	return 0;
+ }
+ 
++/* labels are not guaranteed to be terminated: copy, terminate */
++static void seq_label (const studio_t *s, int i, char l[33])
++{
++	memcpy (l, Studio_Seq (s, i)->label, 32);
++	l[32] = 0;
++}
++
++/* sequences that belong to the set being built: "unsil" ones only (want 1) or all the others (want 0) */
++static int usable (const studio_t *s, int i, int want_unsil)
++{
++	char l[33];
++	seq_label (s, i, l);
++	return label_has (l, "unsil") == want_unsil;
++}
++
+ /* first sequence whose label is exactly one of names (in order), else starts with one of them */
+-static int find_seq (const studio_t *s, const char *const *names)
++static int find_seq (const studio_t *s, const char *const *names, int want_unsil)
+ {
+ 	int n = STUDIO_HDR (s)->numseq, i, k;
++	char l[33];
+ 	for (k = 0; names[k]; k++)
+ 		for (i = 0; i < n; i++)
+-			if (label_is (Studio_Seq (s, i)->label, names[k], 0))
++		{
++			seq_label (s, i, l);
++			if (label_is (l, names[k], 0) && usable (s, i, want_unsil))
+ 				return i;
++		}
+ 	for (k = 0; names[k]; k++)
+ 		for (i = 0; i < n; i++)
+-			if (label_is (Studio_Seq (s, i)->label, names[k], 1))
++		{
++			seq_label (s, i, l);
++			if (label_is (l, names[k], 1) && usable (s, i, want_unsil))
+ 				return i;
++		}
+ 	return -1;
+ }
+ 
+-void Studio_AnimClassify (const studio_t *s, studio_animset_t *set)
++static void classify (const studio_t *s, studio_animset_t *set, int want_unsil)
+ {
+ 	static const char *const idle[] = {"idle1", "idle", NULL};
+ 	static const char *const draw[] = {"draw", "deploy", "pullout", NULL};
+ 	static const char *const reload[] = {"reload", NULL};
+ 	static const char *const holster[] = {"holster", "putaway", "undeploy", NULL};
++	static const char *const attach[] = {"add_silencer", "attach_silencer", "silencer_on", "attach", NULL};
++	static const char *const detach[] = {"detach_silencer", "remove_silencer", "silencer_off", "detach", NULL};
++	static const char *const shstart[] = {"start_reload", "reload_start", "startreload", NULL};
++	static const char *const shins[] = {"insert", "reload_insert", NULL};
++	static const char *const shend[] = {"after_reload", "reload_end", "end_reload", "pump", NULL};
+ 	int n = STUDIO_HDR (s)->numseq, i, k;
+ 
+ 	memset (set, 0, sizeof *set);
+-	set->idle = find_seq (s, idle);
+-	set->draw = find_seq (s, draw);
+-	set->reload = find_seq (s, reload);
+-	set->holster = find_seq (s, holster);
++	set->idle = find_seq (s, idle, want_unsil);
++	set->draw = find_seq (s, draw, want_unsil);
++	set->reload = find_seq (s, reload, want_unsil);
++	set->holster = find_seq (s, holster, want_unsil);
++	set->role[SROLE_ATTACH] = want_unsil ? -1 : find_seq (s, attach, 0);
++	set->role[SROLE_DETACH] = want_unsil ? -1 : find_seq (s, detach, 0);
++	set->role[SROLE_SHELL_START] = want_unsil ? -1 : find_seq (s, shstart, 0);
++	set->role[SROLE_SHELL_INSERT] = want_unsil ? -1 : find_seq (s, shins, 0);
++	set->role[SROLE_SHELL_END] = want_unsil ? -1 : find_seq (s, shend, 0);
+ 
+ 	/* every shot sequence (shoot1, shoot2, ...); dry-fire ones are not shots */
+ 	for (i = 0; i < n && set->numfire < STUDIO_ANIM_MAXFIRE; i++)
+@@ -60,8 +92,9 @@ void Studio_AnimClassify (const studio_t *s, studio_animset_t *set)
+ 		static const char *const shot[] = {"shoot", "fire", "attack", NULL};
+ 		char l[33];
+ 		int hit = 0;
+-		memcpy (l, Studio_Seq (s, i)->label, 32);      /* labels are not guaranteed to be terminated */
+-		l[32] = 0;
++		seq_label (s, i, l);
++		if (!usable (s, i, want_unsil))
++			continue;
+ 		for (k = 0; shot[k]; k++)
+ 			if (label_is (l, shot[k], 1))
+ 				hit = 1;
+@@ -70,6 +103,9 @@ void Studio_AnimClassify (const studio_t *s, studio_animset_t *set)
+ 	}
+ }
+ 
++void Studio_AnimClassify (const studio_t *s, studio_animset_t *set) { classify (s, set, 0); }
++void Studio_AnimClassifyUnsil (const studio_t *s, studio_animset_t *set) { classify (s, set, 1); }
++
+ /* ---- timing ---- */
+ 
+ static float seq_fps (const mstudioseqdesc_t *q) { return q->fps > 0.0f ? q->fps : 30.0f; }
+@@ -384,7 +420,9 @@ void Studio_AnimInit (studio_anim_t *a, const studio_t *s)
+ {
+ 	memset (a, 0, sizeof *a);
+ 	a->s = s;
+-	Studio_AnimClassify (s, &a->set);
++	Studio_AnimClassify (s, &a->sets[0]);
++	Studio_AnimClassifyUnsil (s, &a->sets[1]);
++	a->set = a->sets[0];
+ 	a->state = SA_NONE;
+ 	a->lastfire = -1;
+ 	a->rng = 0x9E3779B9u;
+@@ -393,5 +431,57 @@ void Studio_AnimInit (studio_anim_t *a, const studio_t *s)
+ 	a->ctl[0] = a->ctl[1] = a->ctl[2] = a->ctl[3] = 127;
+ }
+ 
++/* the unsil set with every missing piece taken from the plain one */
++static void merge_unsil (studio_animset_t *out, const studio_animset_t *plain, const studio_animset_t *un)
++{
++	int i;
++	*out = *plain;
++	if (un->idle >= 0) out->idle = un->idle;
++	if (un->draw >= 0) out->draw = un->draw;
++	if (un->reload >= 0) out->reload = un->reload;
++	if (un->holster >= 0) out->holster = un->holster;
++	if (un->numfire > 0)
++	{
++		out->numfire = un->numfire;
++		for (i = 0; i < un->numfire; i++)
++			out->fire[i] = un->fire[i];
++	}
++}
++
++void Studio_AnimSetUnsil (studio_anim_t *a, int on)
++{
++	int old_idle = a->set.idle;
++
++	on = on ? 1 : 0;
++	if (a->busy || on == a->unsil)
++		return;
++	a->unsil = on;
++	if (on)
++		merge_unsil (&a->set, &a->sets[0], &a->sets[1]);
++	else
++		a->set = a->sets[0];
++	a->lastfire = -1;
++	/* an idle that is playing right now changes with it; anything else finishes first */
++	if (a->state == SA_IDLE && a->seq == old_idle && a->set.idle >= 0 && a->set.idle != old_idle)
++		enter (a, SA_IDLE, a->set.idle, a->now);
++}
++
++studio_trigresult_t Studio_AnimPlayRole (studio_anim_t *a, studio_role_t role, float now)
++{
++	int seq;
++
++	if (a->busy || (int)role < 0 || role >= SROLE_NUM)
++		return STRIG_REJECTED;
++	seq = a->set.role[role];
++	if (seq < 0)
++		return STRIG_REJECTED;
++	Studio_AnimUpdate (a, now);
++	if (a->state == SA_NONE || a->state == SA_HOLSTER || a->state == SA_HOLSTERED)
++		return STRIG_REJECTED;
++	enter (a, SA_CUSTOM, seq, now);
++	Studio_AnimUpdate (a, now);                         /* frame-0 events fire right away */
++	return STRIG_ACCEPTED;
++}
++
+ void Studio_AnimSetEventHandler (studio_anim_t *a, studio_event_fn fn, void *user) { a->event_fn = fn; a->user = user; }
+ void Studio_AnimSetSeed (studio_anim_t *a, unsigned int seed) { a->rng = seed ? seed : 0x9E3779B9u; }
+diff --git a/cs16q/engine/studio_anim.h b/cs16q/engine/studio_anim.h
+index 502d642..b9cb5c1 100644
+--- a/cs16q/engine/studio_anim.h
++++ b/cs16q/engine/studio_anim.h
+@@ -5,6 +5,9 @@
+  *   - knows which sequences are the draw / idle / fire / reload / holster ones (from their labels)
+  *   - states: DRAW -> IDLE, IDLE (loops), FIRE -> IDLE, RELOAD -> IDLE, HOLSTER -> HOLSTERED,
+  *     CUSTOM (any other sequence: plays once then returns to idle, or loops if the sequence loops)
++ *   - an "unsilenced" set: sequences whose label contains "unsil" (idle_unsil, shoot1_unsil, ...) replace the plain ones
++ *     while Studio_AnimSetUnsil is on (CS 1.6 USP / M4A1: the plain sequences are the silenced ones); a missing one falls back
++ *   - named one-shot sequences (silencer on / off, shotgun start / insert / finish): Studio_AnimPlayRole
+  *   - a rule table decides what each input may interrupt (no firing while drawing or reloading,
+  *     a weapon switch cancels anything, ...); an input that is only too early is kept briefly
+  *     and replayed when the current state ends
+@@ -44,10 +47,14 @@ typedef enum {
+ 	STRIG_DEFERRED        /* too early: replayed when the current state ends, if still fresh */
+ } studio_trigresult_t;
+ 
++/* one-shot sequences looked up by label; they play once as SA_CUSTOM and return to idle */
++typedef enum { SROLE_ATTACH = 0, SROLE_DETACH, SROLE_SHELL_START, SROLE_SHELL_INSERT, SROLE_SHELL_END, SROLE_NUM } studio_role_t;
++
+ /* which sequence plays which role; -1 = model has none */
+ typedef struct {
+ 	int idle, draw, reload, holster;
+ 	int fire[STUDIO_ANIM_MAXFIRE]; int numfire;
++	int role[SROLE_NUM];
+ } studio_animset_t;
+ 
+ /* Called once per event as the animation passes it. event is the model's event number
+@@ -56,7 +63,9 @@ typedef void (*studio_event_fn) (void *user, int event, const char *options);
+ 
+ typedef struct studio_anim_s {
+ 	const studio_t *s;
+-	studio_animset_t set;
++	studio_animset_t set;      /* the one in use */
++	studio_animset_t sets[2];  /* [0] plain labels, [1] "unsil" labels with fallbacks to [0] */
++	int unsil;
+ 
+ 	studio_state_t state;
+ 	int seq;
+@@ -86,8 +95,17 @@ void Studio_AnimInit (studio_anim_t *a, const studio_t *s);
+ void Studio_AnimSetEventHandler (studio_anim_t *a, studio_event_fn fn, void *user);
+ void Studio_AnimSetSeed (studio_anim_t *a, unsigned int seed);
+ 
+-/* Find the draw/idle/fire/reload/holster sequences of a model by label. */
++/* Find the draw/idle/fire/reload/holster sequences of a model by label. Labels containing "unsil" are left out. */
+ void Studio_AnimClassify (const studio_t *s, studio_animset_t *set);
++/* The same for the "unsil" labels only; fields the model has no unsil sequence for stay -1 / numfire 0. */
++void Studio_AnimClassifyUnsil (const studio_t *s, studio_animset_t *set);
++
++/* Use the unsilenced sequences (1) or the plain ones (0) from the next transition on. An idle that is playing is swapped at once.
++ * Models without unsil sequences ignore this. */
++void Studio_AnimSetUnsil (studio_anim_t *a, int on);
++
++/* Play a named one-shot sequence now. STRIG_REJECTED if the model has none or the weapon is not drawn. */
++studio_trigresult_t Studio_AnimPlayRole (studio_anim_t *a, studio_role_t role, float now);
+ 
+ /* Advance the clock: delivers events, finishes sequences, runs the automatic transitions. */
+ void Studio_AnimUpdate (studio_anim_t *a, float now);
+diff --git a/cs16q/engine/sv_wpn.c b/cs16q/engine/sv_wpn.c
+index 12dc939..3501b04 100644
+--- a/cs16q/engine/sv_wpn.c
++++ b/cs16q/engine/sv_wpn.c
+@@ -20,11 +20,14 @@
+  * Scope: when the zoom of the weapon in hand changes, "cs_zoomfov <deg>;cs_zoomscope <0|1>" is stuffed to the client (gl_csfx.c).
+  * Bullets that hit the world also send TE_CSDECAL (position + normal) for bullet holes.
+  *
++ * Weapon modes: cs_scope (the secondary attack) also toggles the USP / M4A1 silencer and the Glock 18 / FAMAS burst; shotguns reload shell by shell
++ * (Wpn_Think events); .weaponframe carries the animation event for all of it, see SV_CSAnim.
++ *
+  * Damage goes through the progs' T_Damage so kills, scores and pain sounds still work; CS armor is applied here
+  * and Quake's own armor is switched off around the call.
+  *
+  * Cvar cs_wpn 0 returns the player to the progs' weapons.
+- * Commands: cs_give <weapon>, cs_use <weapon>, cs_reload, cs_scope, cs_weapons
++ * Commands: cs_give <weapon>, cs_use <weapon>, cs_reload, cs_scope (secondary attack: zoom / silencer / burst), cs_weapons
+  */
+ #include "quakedef.h"
+ #include "pm_cs.h"
+@@ -47,7 +50,7 @@ typedef struct
+ 	int				lastweapon;
+ 	int				reloading;		// a reload was running at the end of the last frame
+ 	int				animctr;		// view model trigger counter (6 bits)
+-	int				animframe;		// what goes out as .weaponframe: counter << 2 | trigger
++	int				animframe;		// counter << 3 | event; the silencer bit is added when it goes out as .weaponframe
+ 	int				zoomkey;		// weapon * 4 + zoom level last sent to the client, 0 = none
+ 	int				stepidx;
+ 	float			nextstep;
+@@ -68,6 +71,9 @@ static char		*snd_fire[WPN_MAXID][2];
+ static char		*snd_clipout[WPN_MAXID];
+ static char		*snd_clipin[WPN_MAXID];
+ static char		*snd_draw[WPN_MAXID];
++static char		*snd_firesil[WPN_MAXID][2];	// the same with the silencer on (USP, M4A1)
++static char		*snd_insert[WPN_MAXID];			// shotgun: a shell goes in
++static char		*snd_pump[WPN_MAXID];			// shotgun: the pump after the last shell
+ static char		*snd_dry[2];			// dry fire: pistol, rifle
+ static char		*snd_step[4];
+ static int		nsteps;
+@@ -79,6 +85,13 @@ typedef struct
+ 	const char	*fire[2];
+ } wsnd_t;
+ 
++// fire sounds with the silencer on, also from memory
++static const wsnd_t	silsounds[] =
++{
++	{WPN_USP,		{"usp1",				"usp2"}},
++	{WPN_M4A1,		{"m4a1-1",			NULL}}
++};
++
+ static const wsnd_t	firesounds[] =
+ {
+ 	{WPN_P228,		{"p228-1",			NULL}},
+@@ -225,6 +238,34 @@ static void SV_CSPrecacheSounds (int id, const wpn_def_t *w, int slot)
+ 			}
+ 			break;
+ 		}
++	for (i = 0; i < (int)(sizeof(silsounds) / sizeof(silsounds[0])); i++)
++		if (silsounds[i].id == id)
++		{
++			n = 0;
++			for (k = 0; k < 2; k++)
++			{
++				if (!silsounds[i].fire[k])
++					continue;
++				sprintf (file, "weapons/%s.wav", silsounds[i].fire[k]);
++				snd_firesil[id][n] = SV_CSPrecacheSound (file);
++				if (snd_firesil[id][n])
++					n++;
++			}
++			break;
++		}
++	if (Wpn_IsShotgun (w))
++	{
++		if (!SV_CSModelHasSound (m, "insert"))
++		{
++			sprintf (file, "weapons/%s_insertshell.wav", base);
++			snd_insert[id] = SV_CSPrecacheSound (file);
++		}
++		if (!SV_CSModelHasSound (m, "after"))
++		{
++			sprintf (file, "weapons/%s_pump.wav", base);
++			snd_pump[id] = SV_CSPrecacheSound (file);
++		}
++	}
+ 	// the model's own events win: fall back to server side sounds only where the model has none
+ 	if (!SV_CSModelHasSound (m, "reload"))
+ 	{
+@@ -287,6 +328,9 @@ void SV_CSPrecache (void)
+ 	memset (snd_clipin, 0, sizeof(snd_clipin));
+ 	memset (snd_draw, 0, sizeof(snd_draw));
+ 	memset (snd_dry, 0, sizeof(snd_dry));
++	memset (snd_firesil, 0, sizeof(snd_firesil));
++	memset (snd_insert, 0, sizeof(snd_insert));
++	memset (snd_pump, 0, sizeof(snd_pump));
+ 	memset (snd_step, 0, sizeof(snd_step));
+ 	nsteps = 0;
+ 	for (id = 0; id < MAX_SCOREBOARD; id++)
+@@ -360,14 +404,20 @@ void SV_CSAttackInput (int clientnum, int attack)
+ 	slots[clientnum].attack = attack;
+ }
+ 
+-#define CSANIM_DRAW		0
+-#define CSANIM_FIRE		1
+-#define CSANIM_RELOAD	2
++// .weaponframe (one byte): bit 7 = silencer on, bits 6..3 event counter, bits 2..0 what happened.  gl_studio.c decodes it.
++#define CSANIM_DRAW			0
++#define CSANIM_FIRE			1
++#define CSANIM_RELOAD		2
++#define CSANIM_SHELL_END	3
++#define CSANIM_ATTACH		4
++#define CSANIM_DETACH		5
++#define CSANIM_SHELL_START	6
++#define CSANIM_SHELL_INSERT	7
+ 
+ static void SV_CSAnim (wslot_t *s, int trig)
+ {
+-	s->animctr = (s->animctr + 1) & 63;
+-	s->animframe = (s->animctr << 2) | (trig & 3);
++	s->animctr = (s->animctr + 1) & 15;
++	s->animframe = (s->animctr << 3) | (trig & 7);
+ }
+ 
+ /*
+@@ -385,12 +435,23 @@ static void SV_CSSoundFire (edict_t *ent, wslot_t *s)
+ {
+ 	int		id = s->p.weapon;
+ 	int		n;
++	char	**set;
+ 
+-	if (id <= 0 || id >= WPN_MAXID || !snd_fire[id][0])
++	if (id <= 0 || id >= WPN_MAXID)
++		return;
++	set = snd_fire[id];
++	if (s->p.mode[id] & WPN_MODE_SILENCED)
++	{
++		if (snd_firesil[id][0])
++			set = snd_firesil[id];
++	}
++	else if (!snd_fire[id][0] && snd_firesil[id][0])
++		set = snd_firesil[id];		// only the silenced files exist: better than silence
++	if (!set[0])
+ 		return;
+-	n = snd_fire[id][1] ? 2 : 1;
++	n = set[1] ? 2 : 1;
+ 	s->sndalt = (s->sndalt + 1) % n;
+-	SV_CSPlay (ent, 1, snd_fire[id][s->sndalt]);
++	SV_CSPlay (ent, 1, set[s->sndalt]);
+ }
+ 
+ // a weapon was taken out: drop any timed sounds of the one before and play the draw sound
+@@ -596,7 +657,7 @@ static void SV_CSDecalEffect (vec3_t pos, vec3_t normal)
+ One bullet: trace, damage what it hits, and for walls try to pass through (up to 4 walls).
+ ==================
+ */
+-static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, vec3_t dir)
++static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, vec3_t dir, float dmgscale)
+ {
+ 	float	power = 1.0f, travelled = 0, left;
+ 	int		walls, step;
+@@ -617,7 +678,7 @@ static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, ve
+ 
+ 		if (tr.ent && tr.ent != sv.edicts && tr.ent->v.takedamage)
+ 		{
+-			SV_CSDamageEntity (attacker, tr.ent, w, travelled, power, tr.endpos);
++			SV_CSDamageEntity (attacker, tr.ent, w, travelled, power * dmgscale, tr.endpos);
+ 			break;			// bullets stop in bodies
+ 		}
+ 
+@@ -643,6 +704,50 @@ static void SV_CSBullet (edict_t *attacker, const wpn_def_t *w, vec3_t start, ve
+ 	}
+ }
+ 
++// one shot of a trigger pull or a burst: bullets, punch, animation, sound
++static void SV_CSFireShot (edict_t *ent, wslot_t *s, const wpn_def_t *w, const wpn_shot_t *shot)
++{
++	vec3_t	start;
++	int		i;
++
++	VectorAdd (ent->v.origin, ent->v.view_ofs, start);
++	for (i = 0; i < shot->count; i++)
++		SV_CSBullet (ent, w, start, (float *)shot->dir[i], shot->dmgscale);
++	ent->v.punchangle[0] = s->p.punch[0];
++	ent->v.punchangle[1] = s->p.punch[1];
++	SV_CSAnim (s, CSANIM_FIRE);
++	SV_CSSoundFire (ent, s);
++}
++
++// turns the next pending weapon event (silencer, shotgun phases) into an animation trigger and a sound; one per frame
++static void SV_CSDispatchEvent (edict_t *ent, wslot_t *s)
++{
++	unsigned int	ev = s->p.events, bit;
++	int				id = s->p.weapon;
++
++	if (!ev)
++		return;
++	bit = ev & (~ev + 1u);			// lowest set bit
++	s->p.events &= ~bit;
++	switch (bit)
++	{
++	case WPN_EV_ATTACH:		SV_CSAnim (s, CSANIM_ATTACH);		break;
++	case WPN_EV_DETACH:		SV_CSAnim (s, CSANIM_DETACH);		break;
++	case WPN_EV_SHELL_START:	SV_CSAnim (s, CSANIM_SHELL_START);	break;
++	case WPN_EV_SHELL_INSERT:
++		SV_CSAnim (s, CSANIM_SHELL_INSERT);
++		if (id > 0 && id < WPN_MAXID)
++			SV_CSPlay (ent, 3, snd_insert[id]);
++		break;
++	case WPN_EV_SHELL_END:
++		SV_CSAnim (s, CSANIM_SHELL_END);
++		if (id > 0 && id < WPN_MAXID)
++			SV_CSPlay (ent, 3, snd_pump[id]);
++		break;
++	default:							break;
++	}
++}
++
+ static void SV_CSInitLoadout (edict_t *ent, wslot_t *s)
+ {
+ 	unsigned int seed = s->seed;
+@@ -668,9 +773,7 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
+ 	const wpn_def_t	*w;
+ 	wpn_input_t		in;
+ 	wpn_shot_t		shot;
+-	vec3_t			start;
+ 	float			now;
+-	int				i;
+ 
+ 	if (!cs_wpn.value || clientnum < 0 || clientnum >= MAX_SCOREBOARD)
+ 		return;
+@@ -710,24 +813,20 @@ void SV_CSWeaponFrame (edict_t *ent, int clientnum)
+ 		if (!Wpn_Reload (&s->p, now))	// auto reload on an empty magazine; nothing to load it with: click
+ 			SV_CSDryFire (ent, s, w, now);
+ 	}
+-	if (s->p.reloaddone > 0 && !s->reloading)
++	// shotguns announce their reload phases as events; every other weapon has one reload animation
++	if (s->p.reloaddone > 0 && !s->reloading && !Wpn_IsShotgun (w))
+ 	{
+ 		SV_CSAnim (s, CSANIM_RELOAD);
+ 		SV_CSSoundReload (s, now);
+ 	}
+ 	s->reloading = s->p.reloaddone > 0;
+ 	SV_CSSoundPending (ent, s, now);
++	SV_CSDispatchEvent (ent, s);		// a shot below overrides the animation of an event of the same frame
+ 
+-	if (Wpn_PrimaryAttack (&s->p, &in, now, &s->seed, &shot))
+-	{
+-		VectorAdd (ent->v.origin, ent->v.view_ofs, start);
+-		for (i = 0; i < shot.count; i++)
+-			SV_CSBullet (ent, w, start, shot.dir[i]);
+-		ent->v.punchangle[0] = s->p.punch[0];
+-		ent->v.punchangle[1] = s->p.punch[1];
+-		SV_CSAnim (s, CSANIM_FIRE);
+-		SV_CSSoundFire (ent, s);
+-	}
++	if (Wpn_BurstShot (&s->p, &in, now, &s->seed, &shot))
++		SV_CSFireShot (ent, s, w, &shot);
++	else if (Wpn_PrimaryAttack (&s->p, &in, now, &s->seed, &shot))
++		SV_CSFireShot (ent, s, w, &shot);
+ 
+ 	if (s->lastweapon != s->p.weapon)
+ 	{
+@@ -785,7 +884,8 @@ void SV_CSClientData (edict_t *ent)
+ 
+ 	SV_CSSetViewModel (ent, s);
+ 	// with a view model the frame byte is the animation trigger; without one nothing is drawn anyway
+-	ent->v.weaponframe = viewmodel[s->p.weapon] ? s->animframe : 0;
++	ent->v.weaponframe = viewmodel[s->p.weapon] ?
++			s->animframe | ((s->p.mode[s->p.weapon] & WPN_MODE_SILENCED) ? 128 : 0) : 0;
+ 	if (w->clipsize <= 0)
+ 	{
+ 		ent->v.currentammo = 0;
+@@ -884,9 +984,19 @@ static void CS_Reload_f (void)
+ static void CS_Scope_f (void)
+ {
+ 	wslot_t	*s = SV_CSCmdSlot ();
++	int		r, id;
+ 
+-	if (s)
+-		Wpn_Scope (&s->p, (float)sv.time);
++	if (!s)
++		return;
++	id = s->p.weapon;
++	r = Wpn_Secondary (&s->p, (float)sv.time);	// zoom, silencer or burst, whatever the weapon in hand has
++	if (r == WPN_SEC_BURST)
++	{
++		if (s->p.mode[id] & WPN_MODE_BURST)
++			SV_ClientPrintf ("Switched to Burst-Fire mode\n");
++		else
++			SV_ClientPrintf (id == WPN_FAMAS ? "Switched to Full Auto mode\n" : "Switched to Semi-Auto mode\n");
++	}
+ }
+ 
+ static void CS_Weapons_f (void)
+diff --git a/cs16q/engine/wpn_cs.c b/cs16q/engine/wpn_cs.c
+index 663ead9..15e0194 100644
+--- a/cs16q/engine/wpn_cs.c
++++ b/cs16q/engine/wpn_cs.c
+@@ -24,6 +24,29 @@ static const wpn_ammoinfo_t ammoinfo[AMMO_MAXTYPES] = {
+ 	{ 21, 800 }      /* 9mm */
+ };
+ 
++/* shotgun reload phases (start, per shell, finish) and burst timing; approximations of the stock numbers */
++typedef struct { int id; float start, insert, end; } wpn_shell_t;
++static const wpn_shell_t shells[] = {
++	{ WPN_M3,     0.55f, 0.45f, 0.75f },
++	{ WPN_XM1014, 0.55f, 0.30f, 0.75f }
++};
++
++static const wpn_shell_t *shell_of(int id)
++{
++	int i;
++	for (i = 0; i < (int)(sizeof(shells) / sizeof(shells[0])); i++)
++		if (shells[i].id == id)
++			return &shells[i];
++	return 0;
++}
++
++#define BURST_SHOTS    3
++#define BURST_GAP      0.055f   /* between the shots of a burst */
++#define BURST_COOLDOWN 0.5f     /* after the last one */
++
++static int can_burst(int id) { return id == WPN_GLOCK18 || id == WPN_FAMAS; }
++static int can_silence(int id) { return id == WPN_USP || id == WPN_M4A1; }
++
+ static const int ammo_default[AMMO_MAXTYPES] = { 0, 30, 90, 200, 90, 32, 100, 100, 35, 52, 120 };
+ 
+ /* extra per-weapon fields kept next to the public table */
+@@ -130,6 +153,7 @@ int Wpn_Give(wpn_player_t *p, int id)
+ 		return 0;
+ 	p->has[id] = 1;
+ 	p->clip[id] = w->clipsize;
++	p->mode[id] = id == WPN_M4A1 ? WPN_MODE_SILENCED : 0;     /* the M4A1 starts with the silencer on */
+ 	if (w->ammotype && p->ammo[w->ammotype] < ammo_default[w->ammotype])
+ 		p->ammo[w->ammotype] = w->maxammo < ammo_default[w->ammotype] ? w->maxammo : ammo_default[w->ammotype];
+ 	if (!p->weapon)
+@@ -146,6 +170,9 @@ int Wpn_Select(wpn_player_t *p, int id, float now)
+ 		return 1;
+ 	p->weapon = id;
+ 	p->reloaddone = 0;
++	p->shell = 0;
++	p->burstleft = 0;
++	p->events = 0;
+ 	p->scoped = 0;
+ 	p->shotsfired = 0;
+ 	p->accuracy = 0;
+@@ -179,28 +206,20 @@ float Wpn_Spread(const wpn_player_t *p, const wpn_input_t *in)
+ 	return s < 0 ? 0 : s;
+ }
+ 
+-int Wpn_PrimaryAttack(wpn_player_t *p, const wpn_input_t *in, float now, unsigned int *seed, wpn_shot_t *shot)
++static float mode_damage_scale(const wpn_player_t *p, int id)
+ {
+-	const wpn_row_t *r = row_of(p->weapon);
+-	const wpn_def_t *w;
+-	int held = p->firedown, i, k;
+-	float spread, dt;
++	/* silenced USP 30 against 34 unsilenced; every other weapon's mode does not change its damage */
++	if (id == WPN_USP && (p->mode[id] & WPN_MODE_SILENCED))
++		return 30.0f / 34.0f;
++	return 1.0f;
++}
+ 
+-	p->firedown = in->attack;
+-	shot->count = 0;
+-	shot->spread = 0;
+-	if (!r || !in->attack)
+-		return 0;
+-	w = &r->d;
+-	if (now < p->nextattack || p->reloaddone > 0)
+-		return 0;
+-	if (!w->automatic && held)
+-		return 0;
+-	if (w->clipsize > 0 && p->clip[w->id] <= 0)
+-	{
+-		p->nextattack = now + 0.2f; /* dry fire click */
+-		return 0;
+-	}
++/* builds the shot and updates accuracy, punch, ammo and the fire delay; the caller has decided that the weapon fires */
++static void fire_core(wpn_player_t *p, const wpn_row_t *r, const wpn_input_t *in, float now, unsigned int *seed, wpn_shot_t *shot)
++{
++	const wpn_def_t *w = &r->d;
++	int i, k;
++	float spread, dt;
+ 
+ 	/* accuracy before this shot decides its spread */
+ 	dt = now - p->lastfire;
+@@ -213,6 +232,7 @@ int Wpn_PrimaryAttack(wpn_player_t *p, const wpn_input_t *in, float now, unsigne
+ 
+ 	shot->count = w->pellets > WPN_MAXPELLETS ? WPN_MAXPELLETS : w->pellets;
+ 	shot->spread = spread;
++	shot->dmgscale = mode_damage_scale(p, w->id);
+ 	for (i = 0; i < shot->count; i++)
+ 	{
+ 		float sx = spread * Wpn_RandSigned(seed), sy = spread * Wpn_RandSigned(seed);
+@@ -254,6 +274,91 @@ int Wpn_PrimaryAttack(wpn_player_t *p, const wpn_input_t *in, float now, unsigne
+ 		p->clip[w->id]--;
+ 	p->lastfire = now;
+ 	p->nextattack = now + w->firedelay;
++}
++
++int Wpn_IsShotgun(const wpn_def_t *w)
++{
++	return w && w->pellets > 1 && shell_of(w->id) != 0;
++}
++
++void Wpn_ShellTimes(int id, float *start, float *insert, float *end)
++{
++	const wpn_shell_t *sh = shell_of(id);
++	*start = sh ? sh->start : 0;
++	*insert = sh ? sh->insert : 0;
++	*end = sh ? sh->end : 0;
++}
++
++int Wpn_PrimaryAttack(wpn_player_t *p, const wpn_input_t *in, float now, unsigned int *seed, wpn_shot_t *shot)
++{
++	const wpn_row_t *r = row_of(p->weapon);
++	const wpn_def_t *w;
++	int held = p->firedown, burst;
++
++	p->firedown = in->attack;
++	shot->count = 0;
++	shot->spread = 0;
++	shot->dmgscale = 1.0f;
++	if (!r || !in->attack)
++		return 0;
++	w = &r->d;
++	burst = can_burst(w->id) && (p->mode[w->id] & WPN_MODE_BURST);
++	if (now < p->nextattack || p->burstleft > 0)
++		return 0;
++	if (p->reloaddone > 0)
++	{
++		/* a shotgun can be fired between two shells; every other reload has to finish */
++		if (!(p->shell == 2 && p->clip[w->id] > 0))
++			return 0;
++	}
++	if ((!w->automatic || burst) && held)
++		return 0;
++	if (w->clipsize > 0 && p->clip[w->id] <= 0)
++	{
++		p->nextattack = now + 0.2f; /* dry fire click */
++		return 0;
++	}
++	if (p->shell)                   /* the shot ends the shell reload */
++	{
++		p->shell = 0;
++		p->reloaddone = 0;
++	}
++
++	fire_core(p, r, in, now, seed, shot);
++	if (burst)
++	{
++		p->burstleft = BURST_SHOTS - 1;
++		p->burstnext = now + BURST_GAP;
++		p->nextattack = p->burstnext;
++	}
++	return 1;
++}
++
++int Wpn_BurstShot(wpn_player_t *p, const wpn_input_t *in, float now, unsigned int *seed, wpn_shot_t *shot)
++{
++	const wpn_row_t *r = row_of(p->weapon);
++
++	shot->count = 0;
++	shot->spread = 0;
++	shot->dmgscale = 1.0f;
++	if (p->burstleft <= 0)
++		return 0;
++	if (!r || p->reloaddone > 0 || (r->d.clipsize > 0 && p->clip[r->d.id] <= 0))
++	{
++		p->burstleft = 0;           /* out of ammo, or a reload cut it short */
++		return 0;
++	}
++	if (now < p->burstnext)
++		return 0;
++	fire_core(p, r, in, now, seed, shot);
++	p->burstleft--;
++	if (p->burstleft > 0)
++	{
++		p->burstnext = now + BURST_GAP;
++		p->nextattack = p->burstnext;
++	}
++	else
++		p->nextattack = now + BURST_COOLDOWN;
+ 	return 1;
+ }
+ 
+@@ -264,9 +369,22 @@ int Wpn_Reload(wpn_player_t *p, float now)
+ 		return 0;
+ 	if (p->clip[w->id] >= w->clipsize || p->ammo[w->ammotype] <= 0)
+ 		return 0;
+-	/* shotguns load one shell at a time: approximated as reloadtime per missing shell */
+-	p->reloaddone = now + w->reloadtime * (w->pellets > 1 ? (float)(w->clipsize - p->clip[w->id]) : 1.0f);
+-	p->nextattack = p->reloaddone;
++	p->burstleft = 0;
++	if (Wpn_IsShotgun(w))
++	{
++		/* start animation, then one shell per insert, then the pump; Wpn_Think moves through the phases */
++		const wpn_shell_t *sh = shell_of(w->id);
++		p->shell = 1;
++		p->shellnext = now + sh->start;
++		p->reloaddone = p->shellnext;
++		p->nextattack = p->shellnext;
++		p->events |= WPN_EV_SHELL_START;
++	}
++	else
++	{
++		p->reloaddone = now + w->reloadtime;
++		p->nextattack = p->reloaddone;
++	}
+ 	p->scoped = 0;
+ 	p->shotsfired = 0;
+ 	return 1;
+@@ -276,11 +394,43 @@ void Wpn_Think(wpn_player_t *p, float now)
+ {
+ 	const wpn_row_t *r = row_of(p->weapon);
+ 	const wpn_def_t *w;
+-	int need, take;
++	const wpn_shell_t *sh;
++	int need, take, guard;
+ 	if (!r)
+ 		return;
+ 	w = &r->d;
+-	if (p->reloaddone > 0 && now >= p->reloaddone)
++	sh = shell_of(w->id);
++	if (p->shell && !sh)
++		p->shell = 0;               /* cannot happen with a consistent player; do not get stuck */
++	for (guard = 0; p->shell && now >= p->shellnext && guard < 64; guard++)
++	{
++		if (p->shell == 3)          /* pump finished */
++		{
++			p->shell = 0;
++			p->reloaddone = 0;
++			p->accuracy = accuracy_start(r);
++			break;
++		}
++		/* phase 1 (start) or 2 (a shell went in) is over: next shell, or finish */
++		if (p->clip[w->id] < w->clipsize && p->ammo[w->ammotype] > 0)
++		{
++			p->clip[w->id]++;
++			p->ammo[w->ammotype]--;
++			p->shell = 2;
++			p->shellnext += sh->insert;
++			p->events |= WPN_EV_SHELL_INSERT;
++			p->reloaddone = p->shellnext;
++		}
++		else
++		{
++			p->shell = 3;
++			p->shellnext += sh->end;
++			p->events |= WPN_EV_SHELL_END;
++			p->reloaddone = p->shellnext;
++			p->nextattack = p->shellnext;
++		}
++	}
++	if (!p->shell && p->reloaddone > 0 && now >= p->reloaddone)
+ 	{
+ 		need = w->clipsize - p->clip[w->id];
+ 		take = need < p->ammo[w->ammotype] ? need : p->ammo[w->ammotype];
+@@ -297,6 +447,41 @@ void Wpn_Think(wpn_player_t *p, float now)
+ 	}
+ }
+ 
++int Wpn_Secondary(wpn_player_t *p, float now)
++{
++	const wpn_def_t *w = Wpn_Def(p->weapon);
++	int id;
++
++	if (!w)
++		return WPN_SEC_NONE;
++	id = w->id;
++	if (w->scopedspeed > 0)
++	{
++		Wpn_Scope(p, now);
++		return WPN_SEC_SCOPE;
++	}
++	if (can_silence(id))
++	{
++		if (p->reloaddone > 0 || p->burstleft > 0 || now < p->nextattack)
++			return WPN_SEC_BUSY;
++		p->mode[id] ^= WPN_MODE_SILENCED;
++		p->events |= (p->mode[id] & WPN_MODE_SILENCED) ? WPN_EV_ATTACH : WPN_EV_DETACH;
++		p->nextattack = now + (id == WPN_USP ? 3.13f : 2.0f);   /* the animation: no shooting while the silencer goes on or off */
++		p->shotsfired = 0;
++		return WPN_SEC_SILENCER;
++	}
++	if (can_burst(id))
++	{
++		if (p->burstleft > 0 || p->reloaddone > 0)
++			return WPN_SEC_BUSY;
++		p->mode[id] ^= WPN_MODE_BURST;
++		if (now + 0.3f > p->nextattack)
++			p->nextattack = now + 0.3f;
++		return WPN_SEC_BURST;
++	}
++	return WPN_SEC_NONE;
++}
++
+ int Wpn_Scope(wpn_player_t *p, float now)
+ {
+ 	const wpn_def_t *w = Wpn_Def(p->weapon);
+diff --git a/cs16q/engine/wpn_cs.h b/cs16q/engine/wpn_cs.h
+index 697d6ce..f1aa628 100644
+--- a/cs16q/engine/wpn_cs.h
++++ b/cs16q/engine/wpn_cs.h
+@@ -110,8 +110,23 @@ typedef struct wpn_player_s
+ 	int   scoped;                      /* 0 none, 1 first zoom, 2 second zoom */
+ 	int   firedown;                    /* attack held on the previous call (semi-auto lockout) */
+ 	float punch[2];                    /* view punch pitch, yaw produced by the last shot */
++	int   mode[WPN_MAXID];             /* WPN_MODE_ bits per weapon (silencer on, burst on) */
++	int   shell;                       /* shotgun reload phase: 0 none, 1 start, 2 inserting, 3 ending */
++	float shellnext;                   /* server time the current shell phase ends */
++	int   burstleft;                   /* shots still to come in the running burst */
++	float burstnext;                   /* server time of the next burst shot */
++	unsigned int events;               /* WPN_EV_ bits for the game to turn into animations; it clears the ones it handled */
+ } wpn_player_t;
+ 
++#define WPN_MODE_SILENCED  1           /* USP, M4A1 */
++#define WPN_MODE_BURST     2           /* Glock 18, FAMAS */
++
++#define WPN_EV_ATTACH        1         /* silencer screwed on */
++#define WPN_EV_DETACH        2
++#define WPN_EV_SHELL_START   4         /* shotgun reload: start, one shell in, finished */
++#define WPN_EV_SHELL_INSERT  8
++#define WPN_EV_SHELL_END     16
++
+ /* what a shot produces: aim directions (unit vectors) for the game to trace */
+ #define WPN_MAXPELLETS 9
+ typedef struct wpn_shot_s
+@@ -119,6 +134,7 @@ typedef struct wpn_shot_s
+ 	int   count;
+ 	float dir[WPN_MAXPELLETS][3];
+ 	float spread;
++	float dmgscale;                    /* damage factor of the weapon's current mode (silenced USP 30/34), 1.0 otherwise */
+ } wpn_shot_t;
+ 
+ typedef struct wpn_input_s
+@@ -150,6 +166,20 @@ int   Wpn_Reload(wpn_player_t *p, float now);
+ void  Wpn_Think(wpn_player_t *p, float now);
+ /* secondary: toggles scope on scoped weapons. Returns the new zoom level, -1 if the weapon has no scope. */
+ int   Wpn_Scope(wpn_player_t *p, float now);
++/* what the secondary attack button does for the current weapon */
++#define WPN_SEC_NONE      0            /* nothing */
++#define WPN_SEC_SCOPE     1            /* zoom level changed (p->scoped) */
++#define WPN_SEC_SILENCER  2            /* USP / M4A1: silencer toggled, p->mode, WPN_EV_ATTACH or WPN_EV_DETACH set */
++#define WPN_SEC_BURST     3            /* Glock 18 / FAMAS: burst mode toggled, p->mode */
++#define WPN_SEC_BUSY      4            /* the weapon has one, but not right now (reloading, firing, drawing) */
++int   Wpn_Secondary(wpn_player_t *p, float now);
++/* call every frame before Wpn_PrimaryAttack: fires the rest of a burst (1 = shot filled). */
++int   Wpn_BurstShot(wpn_player_t *p, const wpn_input_t *in, float now, unsigned int *seed, wpn_shot_t *shot);
++/* shotguns (pellets > 1) reload one shell at a time; firing between shells interrupts the reload. */
++int   Wpn_IsShotgun(const wpn_def_t *w);
++/* shell reload times in seconds: start, per shell, finish. 0 for weapons that do not reload that way. */
++void  Wpn_ShellTimes(int id, float *start, float *insert, float *end);
++
+ /* movement speed limit for the current weapon, for pm.clientmaxspeed (0 = none) */
+ float Wpn_MaxSpeed(const wpn_player_t *p);
+ 
+diff --git a/cs16q/tests/studio_test.c b/cs16q/tests/studio_test.c
+index 0766cdf..5f8c727 100644
+--- a/cs16q/tests/studio_test.c
++++ b/cs16q/tests/studio_test.c
+@@ -64,12 +64,17 @@ static void build (blob_t *main, blob_t *tex, blob_t *grp, int split)
+ 	/* sequences, all 3 frames at 10 fps (0.2 s) sharing one animation: the state machine tests need the
+ 	 * labels (idle, draw, two shots, reload, holster) and a few events, not different motion */
+ 	{
+-		static const struct { const char *label; int ev_frame, ev_code; const char *ev_opt; } defs[6] = {
++		static const struct { const char *label; int ev_frame, ev_code; const char *ev_opt; } defs[15] = {
+ 			{"idle", 1, 5001, ""}, {"draw", 2, 7002, ""}, {"shoot1", 0, 7001, "flash"},
+-			{"shoot2", 0, 7001, "flash"}, {"reload", 1, 7004, "snd.wav"}, {"holster", -1, 0, ""}};
+-		mstudioseqdesc_t qs[6]; int k;
++			{"shoot2", 0, 7001, "flash"}, {"reload", 1, 7004, "snd.wav"}, {"holster", -1, 0, ""},
++			/* 6.. : unsilenced variants (no reload_unsil on purpose), silencer and shotgun sequences */
++			{"idle_unsil", 1, 7010, ""}, {"shoot1_unsil", 0, 7011, ""}, {"draw_unsil", 2, 7012, ""},
++			{"add_silencer", 1, 7020, ""}, {"detach_silencer", 1, 7021, ""},
++			{"start_reload", 1, 7030, ""}, {"insert", 1, 7031, ""}, {"after_reload", 1, 7032, ""},
++			{"shoot_unsil_empty", -1, 0, ""}};
++		mstudioseqdesc_t qs[15]; int k;
+ 		memset (qs, 0, sizeof qs);
+-		for (k = 0; k < 6; k++)
++		for (k = 0; k < 15; k++)
+ 		{
+ 			memset (&ev, 0, sizeof ev);
+ 			ev.frame = defs[k].ev_frame; ev.event = defs[k].ev_code; strcpy (ev.options, defs[k].ev_opt);
+@@ -77,7 +82,7 @@ static void build (blob_t *main, blob_t *tex, blob_t *grp, int split)
+ 			if (defs[k].ev_frame >= 0) { qs[k].numevents = 1; qs[k].eventindex = put (main, &ev, sizeof ev); }
+ 			qs[k].animindex = animoff; qs[k].seqgroup = split ? 1 : 0;
+ 		}
+-		h.numseq = 6; h.seqindex = put (main, qs, sizeof qs);
++		h.numseq = 15; h.seqindex = put (main, qs, sizeof qs);
+ 	}
+ 
+ 	memset (&at, 0, sizeof at); at.bone = 1;
+@@ -246,6 +251,7 @@ static void anim_smoke (const studio_t *s)
+ 	sink += sum;
+ }
+ 
++static void test_anim_modes (const studio_t *s);
+ static void test_anim (const studio_t *s)
+ {
+ 	static studio_anim_t a;
+@@ -368,6 +374,62 @@ static void test_anim (const studio_t *s)
+ 	CHECK (a.state == SA_IDLE);
+ }
+ 
++/* unsilenced set, silencer and shotgun sequences */
++static void test_anim_modes (const studio_t *s)
++{
++	static studio_anim_t a;
++	int i;
++
++	Studio_AnimInit (&a, s);
++	/* plain set never contains the unsil labels; the unsil set has what the model has, the rest falls back */
++	CHECK (a.sets[0].idle == 0 && a.sets[0].draw == 1 && a.sets[0].numfire == 2 && a.sets[0].reload == 4);
++	CHECK (a.sets[1].idle == 6 && a.sets[1].draw == 8 && a.sets[1].numfire == 1 && a.sets[1].fire[0] == 7);
++	CHECK (a.sets[1].reload == -1 && a.sets[1].holster == -1);          /* the empty dry-fire one is not a shot */
++	CHECK (a.set.role[SROLE_ATTACH] == 9 && a.set.role[SROLE_DETACH] == 10);
++	CHECK (a.set.role[SROLE_SHELL_START] == 11 && a.set.role[SROLE_SHELL_INSERT] == 12 && a.set.role[SROLE_SHELL_END] == 13);
++
++	Studio_AnimSetUnsil (&a, 1);
++	CHECK (a.unsil == 1 && a.set.idle == 6 && a.set.draw == 8 && a.set.numfire == 1 && a.set.fire[0] == 7);
++	CHECK (a.set.reload == 4 && a.set.holster == 5);                    /* fell back to the plain ones */
++	CHECK (a.set.role[SROLE_ATTACH] == 9);                              /* roles are shared */
++	CHECK (Studio_AnimTrigger (&a, STRIG_DRAW, 1.0f) == STRIG_ACCEPTED && a.seq == 8);
++	CHECK (Studio_AnimTrigger (&a, STRIG_FIRE, 1.0f) == STRIG_DEFERRED);   /* still drawing */
++	Studio_AnimUpdate (&a, 1.6f);                                       /* draw ended, idle_unsil running */
++	CHECK (a.state == SA_IDLE && a.seq == 6);
++	CHECK (Studio_AnimTrigger (&a, STRIG_FIRE, 2.0f) == STRIG_ACCEPTED && a.seq == 7);
++	Studio_AnimSetUnsil (&a, 0);                                        /* the swap waits for the shot to end... */
++	CHECK (a.seq == 7);
++	Studio_AnimUpdate (&a, 2.5f);
++	CHECK (a.state == SA_IDLE && a.seq == 0);                           /* ...then idle is the plain one */
++	Studio_AnimSetUnsil (&a, 1);                                        /* a playing idle swaps at once */
++	CHECK (a.state == SA_IDLE && a.seq == 6);
++	Studio_AnimSetUnsil (&a, 1);
++	CHECK (a.seq == 6);                                                 /* no change, no restart */
++
++	/* one-shot roles: play once as CUSTOM, then idle; events delivered */
++	evn = 0; Studio_AnimSetEventHandler (&a, on_event, 0);
++	CHECK (Studio_AnimPlayRole (&a, SROLE_ATTACH, 5.0f) == STRIG_ACCEPTED);
++	CHECK (a.state == SA_CUSTOM && a.seq == 9);
++	Studio_AnimUpdate (&a, 5.5f);
++	CHECK (count_ev (7020) == 1);
++	Studio_AnimUpdate (&a, 6.0f);
++	CHECK (a.state == SA_IDLE && a.seq == 6);
++	CHECK (Studio_AnimPlayRole (&a, SROLE_SHELL_INSERT, 7.0f) == STRIG_ACCEPTED && a.seq == 12);
++	CHECK (Studio_AnimPlayRole (&a, SROLE_SHELL_INSERT, 7.05f) == STRIG_ACCEPTED && a.seq == 12);   /* next shell cuts in */
++	CHECK (Studio_AnimPlayRole (&a, SROLE_NUM, 7.1f) == STRIG_REJECTED);
++	CHECK (Studio_AnimPlayRole (&a, (studio_role_t)-1, 7.1f) == STRIG_REJECTED);
++	/* not while the weapon is down or was never drawn */
++	CHECK (Studio_AnimTrigger (&a, STRIG_HOLSTER, 8.0f) == STRIG_ACCEPTED);
++	CHECK (Studio_AnimPlayRole (&a, SROLE_ATTACH, 8.1f) == STRIG_REJECTED);
++	Studio_AnimInit (&a, s);
++	CHECK (Studio_AnimPlayRole (&a, SROLE_ATTACH, 0.0f) == STRIG_REJECTED);
++	/* a model with none of these: everything is rejected, unsil is a no-op */
++	for (i = 0; i < SROLE_NUM; i++)
++		a.set.role[i] = -1;
++	Studio_AnimTrigger (&a, STRIG_DRAW, 0.0f);
++	CHECK (Studio_AnimPlayRole (&a, SROLE_DETACH, 0.5f) == STRIG_REJECTED);
++}
++
+ static int run_one (const unsigned char *m, int msz, const unsigned char *t, int tsz, const unsigned char *g, int gsz)
+ {
+ 	studio_t s;
+@@ -464,6 +526,7 @@ int main (int argc, char **argv)
+ 
+ 	/* animation state machine */
+ 	test_anim (&s);
++	test_anim_modes (&s);
+ 
+ 	/* 2. split model without its extra files must be rejected, not crash */
+ 	memset (&s, 0, sizeof s); s.data = pm.b; s.size = pm.n;
+diff --git a/cs16q/tests/wpn_test.c b/cs16q/tests/wpn_test.c
+index b7cc7b6..3152d95 100644
+--- a/cs16q/tests/wpn_test.c
++++ b/cs16q/tests/wpn_test.c
+@@ -206,6 +206,175 @@ static void test_scope_and_speed(void)
+ 	CHECK(p.nextattack > 9.5f);                        /* draw delay */
+ }
+ 
++static void test_shotgun_shell_reload(void)
++{
++	wpn_player_t p; wpn_input_t in = stand(1); wpn_shot_t s; unsigned int seed = 3;
++	float st, ins, en, t;
++	int i, inserts = 0;
++	Wpn_ShellTimes(WPN_M3, &st, &ins, &en);
++	CHECK(st > 0 && ins > 0 && en > 0);
++	Wpn_ShellTimes(WPN_AK47, &st, &ins, &en);
++	CHECK(st == 0 && ins == 0 && en == 0);
++	CHECK(Wpn_IsShotgun(Wpn_Def(WPN_M3)) && Wpn_IsShotgun(Wpn_Def(WPN_XM1014)) && !Wpn_IsShotgun(Wpn_Def(WPN_AK47)));
++
++	Wpn_Reset(&p);
++	Wpn_Give(&p, WPN_M3);
++	p.clip[WPN_M3] = 5;                                   /* three shells missing */
++	Wpn_ShellTimes(WPN_M3, &st, &ins, &en);
++	CHECK(Wpn_Reload(&p, 10.0f) == 1);
++	CHECK(p.shell == 1 && (p.events & WPN_EV_SHELL_START));
++	CHECK(p.clip[WPN_M3] == 5);                           /* nothing loaded by the start animation */
++	CHECK(Wpn_Reload(&p, 10.1f) == 0);                    /* already running */
++	p.events = 0;
++	Wpn_Think(&p, 10.0f + st - 0.01f);
++	CHECK(p.shell == 1 && p.events == 0);
++	CHECK(Wpn_PrimaryAttack(&p, &in, 10.0f + st - 0.01f, &seed, &s) == 0);   /* cannot shoot before the first shell */
++	Wpn_Think(&p, 10.0f + st + 0.001f);
++	CHECK(p.shell == 2 && p.clip[WPN_M3] == 6 && (p.events & WPN_EV_SHELL_INSERT));
++	CHECK(p.reloaddone > 0);
++	/* one shell per insert time */
++	t = 10.0f + st;
++	for (i = 0; i < 3; i++)
++	{
++		t += ins;
++		p.events = 0;
++		Wpn_Think(&p, t + 0.001f);
++		if (p.events & WPN_EV_SHELL_INSERT) inserts++;
++	}
++	CHECK(inserts == 2);                                  /* shells 7 and 8; after the 8th the finish phase begins */
++	CHECK(p.clip[WPN_M3] == 8 && p.ammo[AMMO_BUCKSHOT] == 32 - 3);
++	CHECK(p.shell == 3 && (p.events & WPN_EV_SHELL_END));
++	CHECK(Wpn_PrimaryAttack(&p, &in, t + 0.01f, &seed, &s) == 0);   /* the pump */
++	Wpn_Think(&p, t + en + 0.01f);
++	CHECK(p.shell == 0 && p.reloaddone == 0);
++	p.firedown = 0;                                       /* trigger released */
++	CHECK(Wpn_PrimaryAttack(&p, &in, t + en + 0.02f, &seed, &s) == 1);
++	p.firedown = 0; p.nextattack = 0;
++	CHECK(Wpn_Reload(&p, t + 10.0f) == 1);                /* 7/8 now: reloads again */
++}
++
++static void test_shotgun_interrupt_and_limits(void)
++{
++	wpn_player_t p; wpn_input_t in = stand(1); wpn_shot_t s; unsigned int seed = 3;
++	float st, ins, en;
++	Wpn_ShellTimes(WPN_XM1014, &st, &ins, &en);
++	Wpn_Reset(&p);
++	Wpn_Give(&p, WPN_XM1014);
++	p.clip[WPN_XM1014] = 0;
++	p.ammo[AMMO_BUCKSHOT] = 2;
++	CHECK(Wpn_Reload(&p, 1.0f) == 1);
++	Wpn_Think(&p, 1.0f + st + 0.001f);
++	CHECK(p.clip[WPN_XM1014] == 1 && p.shell == 2);
++	/* firing between shells ends the reload and keeps what was loaded */
++	CHECK(Wpn_PrimaryAttack(&p, &in, 1.0f + st + 0.01f, &seed, &s) == 1);
++	CHECK(s.count == 6);
++	CHECK(p.shell == 0 && p.reloaddone == 0 && p.clip[WPN_XM1014] == 0 && p.ammo[AMMO_BUCKSHOT] == 1);
++	/* only one reserve shell: one insert, then the pump */
++	p.firedown = 0; p.nextattack = 0;
++	CHECK(Wpn_Reload(&p, 5.0f) == 1);
++	Wpn_Think(&p, 5.0f + st + 0.001f);
++	Wpn_Think(&p, 5.0f + st + ins + 0.002f);
++	CHECK(p.clip[WPN_XM1014] == 1 && p.ammo[AMMO_BUCKSHOT] == 0 && p.shell == 3);
++	/* a weapon switch cancels the whole thing */
++	p.shell = 2; p.reloaddone = 99;
++	Wpn_Give(&p, WPN_KNIFE);
++	CHECK(Wpn_Select(&p, WPN_KNIFE, 6.0f) == 1);
++	CHECK(p.shell == 0 && p.reloaddone == 0 && p.events == 0);
++	/* a late Wpn_Think after a long pause must not loop forever or overfill */
++	Wpn_Select(&p, WPN_XM1014, 7.0f);
++	p.clip[WPN_XM1014] = 0; p.ammo[AMMO_BUCKSHOT] = 32;
++	p.nextattack = 0;
++	CHECK(Wpn_Reload(&p, 8.0f) == 1);
++	Wpn_Think(&p, 1000.0f);
++	CHECK(p.clip[WPN_XM1014] == 7 && p.ammo[AMMO_BUCKSHOT] == 25 && p.shell == 0);
++}
++
++static void test_silencer(void)
++{
++	wpn_player_t p; wpn_input_t in = stand(1); wpn_shot_t s; unsigned int seed = 5;
++	float t = 5.0f;
++	Wpn_Reset(&p);
++	Wpn_Give(&p, WPN_USP); Wpn_Give(&p, WPN_M4A1);
++	CHECK(!(p.mode[WPN_USP] & WPN_MODE_SILENCED));
++	CHECK(p.mode[WPN_M4A1] & WPN_MODE_SILENCED);          /* the M4A1 starts silenced */
++	CHECK(Wpn_Select(&p, WPN_M4A1, 0.5f) == 1);
++	CHECK(Wpn_Select(&p, WPN_USP, 1.0f) == 1);
++	CHECK(Wpn_Secondary(&p, 1.0f) == WPN_SEC_BUSY);       /* still drawing */
++	CHECK(Wpn_PrimaryAttack(&p, &in, t, &seed, &s) == 1);
++	NEAR(s.dmgscale, 1.0, 1e-6);
++	p.firedown = 0;
++	CHECK(Wpn_Secondary(&p, t + 0.1f) == WPN_SEC_BUSY);   /* fire delay */
++	CHECK(Wpn_Secondary(&p, t + 1.0f) == WPN_SEC_SILENCER);
++	CHECK((p.mode[WPN_USP] & WPN_MODE_SILENCED) && (p.events & WPN_EV_ATTACH) && !(p.events & WPN_EV_DETACH));
++	CHECK(Wpn_PrimaryAttack(&p, &in, t + 2.0f, &seed, &s) == 0);   /* busy with the animation */
++	p.firedown = 0;
++	CHECK(Wpn_PrimaryAttack(&p, &in, t + 5.0f, &seed, &s) == 1);
++	NEAR(s.dmgscale, 30.0 / 34.0, 1e-5);
++	p.events = 0; p.firedown = 0;
++	CHECK(Wpn_Secondary(&p, t + 10.0f) == WPN_SEC_SILENCER);
++	CHECK(!(p.mode[WPN_USP] & WPN_MODE_SILENCED) && (p.events & WPN_EV_DETACH));
++	p.clip[WPN_USP] = 3;
++	CHECK(Wpn_Reload(&p, t + 20.0f) == 1);
++	CHECK(Wpn_Secondary(&p, t + 20.1f) == WPN_SEC_BUSY);  /* not while reloading */
++	/* M4A1: same toggle, no damage change; weapons without secondary say so */
++	Wpn_Select(&p, WPN_M4A1, t + 30.0f);
++	CHECK(Wpn_Secondary(&p, t + 40.0f) == WPN_SEC_SILENCER);
++	CHECK(!(p.mode[WPN_M4A1] & WPN_MODE_SILENCED));
++	CHECK(Wpn_PrimaryAttack(&p, &in, t + 50.0f, &seed, &s) == 1);
++	NEAR(s.dmgscale, 1.0, 1e-6);
++	Wpn_Give(&p, WPN_AK47);
++	Wpn_Select(&p, WPN_AK47, t + 60.0f);
++	CHECK(Wpn_Secondary(&p, t + 70.0f) == WPN_SEC_NONE);
++	Wpn_Give(&p, WPN_AWP);
++	Wpn_Select(&p, WPN_AWP, t + 80.0f);
++	CHECK(Wpn_Secondary(&p, t + 90.0f) == WPN_SEC_SCOPE && p.scoped == 1);
++}
++
++static void test_burst(void)
++{
++	wpn_player_t p; wpn_input_t in = stand(1), off = stand(0); wpn_shot_t s; unsigned int seed = 9;
++	float t = 5.0f, tt;
++	int shots = 0, i;
++	Wpn_Reset(&p);
++	Wpn_Give(&p, WPN_GLOCK18);
++	Wpn_Select(&p, WPN_GLOCK18, 0.0f);
++	CHECK(Wpn_Secondary(&p, t) == WPN_SEC_BURST && (p.mode[WPN_GLOCK18] & WPN_MODE_BURST));
++	/* one trigger pull = three shots with the gap, then the cooldown */
++	CHECK(Wpn_PrimaryAttack(&p, &in, t + 1.0f, &seed, &s) == 1);
++	CHECK(p.burstleft == 2 && p.clip[WPN_GLOCK18] == 19);
++	shots = 1;
++	CHECK(Wpn_BurstShot(&p, &in, t + 1.0f + 0.01f, &seed, &s) == 0);   /* too early */
++	CHECK(Wpn_PrimaryAttack(&p, &in, t + 1.0f + 0.06f, &seed, &s) == 0);   /* no manual shot in a burst */
++	for (tt = t + 1.0f, i = 0; i < 40 && p.burstleft > 0; i++)
++	{
++		tt += 0.02f;
++		if (Wpn_BurstShot(&p, &in, tt, &seed, &s)) { shots++; CHECK(s.count == 1); }
++	}
++	CHECK(shots == 3 && p.burstleft == 0 && p.clip[WPN_GLOCK18] == 17);
++	CHECK(Wpn_PrimaryAttack(&p, &in, tt + 0.1f, &seed, &s) == 0);      /* cooldown */
++	CHECK(Wpn_PrimaryAttack(&p, &off, tt + 0.2f, &seed, &s) == 0);
++	CHECK(Wpn_PrimaryAttack(&p, &in, tt + 1.0f, &seed, &s) == 1);      /* released and pressed again */
++	/* the burst stops when the magazine runs dry or a reload starts */
++	p.burstleft = 2; p.burstnext = 0; p.clip[WPN_GLOCK18] = 0;
++	CHECK(Wpn_BurstShot(&p, &in, 100.0f, &seed, &s) == 0 && p.burstleft == 0);
++	p.burstleft = 2; p.burstnext = 0; p.clip[WPN_GLOCK18] = 5; p.nextattack = 0;
++	CHECK(Wpn_Reload(&p, 100.0f) == 1 && p.burstleft == 0);
++	/* toggling is refused mid-burst, and works back */
++	p.reloaddone = 0; p.burstleft = 1;
++	CHECK(Wpn_Secondary(&p, 200.0f) == WPN_SEC_BUSY);
++	p.burstleft = 0;
++	CHECK(Wpn_Secondary(&p, 200.0f) == WPN_SEC_BURST && !(p.mode[WPN_GLOCK18] & WPN_MODE_BURST));
++	/* FAMAS has it too, and stays automatic in its normal mode */
++	Wpn_Give(&p, WPN_FAMAS);
++	Wpn_Select(&p, WPN_FAMAS, 300.0f);
++	in = stand(1);
++	CHECK(Wpn_PrimaryAttack(&p, &in, 310.0f, &seed, &s) == 1);
++	CHECK(Wpn_PrimaryAttack(&p, &in, 310.0f + Wpn_Def(WPN_FAMAS)->firedelay + 0.001f, &seed, &s) == 1);
++	p.nextattack = 0; p.firedown = 0;
++	CHECK(Wpn_Secondary(&p, 320.0f) == WPN_SEC_BURST);
++	CHECK(Wpn_PrimaryAttack(&p, &in, 330.0f, &seed, &s) == 1 && p.burstleft == 2);
++}
++
+ static void test_damage(void)
+ {
+ 	const wpn_def_t *ak = Wpn_Def(WPN_AK47), *awp = Wpn_Def(WPN_AWP);
+@@ -268,26 +437,29 @@ static void fuzz(long steps)
+ 	unsigned int seed = 99, r = 7;
+ 	float now = 1.0f;
+ 	long i;
+-	int ids[] = { WPN_KNIFE, WPN_USP, WPN_GLOCK18, WPN_DEAGLE, WPN_MP5N, WPN_AK47, WPN_M4A1, WPN_SCOUT, WPN_AWP, WPN_M3, 2, 99, -1 };
++	int ids[] = { WPN_KNIFE, WPN_USP, WPN_GLOCK18, WPN_DEAGLE, WPN_MP5N, WPN_AK47, WPN_M4A1, WPN_SCOUT, WPN_AWP, WPN_M3, 2, 99, -1, WPN_XM1014, WPN_FAMAS };
+ 	Wpn_Reset(&p);
+-	for (i = 0; i < 13; i++) Wpn_Give(&p, ids[i]);
++	for (i = 0; i < 15; i++) Wpn_Give(&p, ids[i]);
+ 	for (i = 0; i < steps; i++)
+ 	{
+ 		int op, k;
+ 		r = r * 1664525u + 1013904223u;
+-		op = (r >> 24) % 8;
++		op = (r >> 24) % 10;
+ 		now += (float)((r >> 8) & 0xff) / 1000.0f;
+ 		in = stand((r >> 5) & 1);
+ 		in.onground = (r >> 6) & 1; in.ducking = (r >> 7) & 1; in.speed2d = (float)((r >> 12) & 0x1ff);
+ 		switch (op)
+ 		{
+-		case 0: Wpn_Select(&p, ids[(r >> 16) % 13], now); break;
++		case 0: Wpn_Select(&p, ids[(r >> 16) % 15], now); break;
+ 		case 1: Wpn_Reload(&p, now); break;
+ 		case 2: Wpn_Scope(&p, now); break;
+ 		case 3: p.ammo[1 + (r >> 20) % 10] = (int)((r >> 10) & 0x3f); break;
++		case 4: Wpn_Secondary(&p, now); break;
++		case 5: Wpn_BurstShot(&p, &in, now, &seed, &s); break;
+ 		default: Wpn_PrimaryAttack(&p, &in, now, &seed, &s); break;
+ 		}
+ 		Wpn_Think(&p, now);
++		p.events &= (unsigned)(r >> 3);      /* the game clears what it handled, sometimes all of it */
+ 		for (k = 0; k < WPN_MAXID; k++)
+ 		{
+ 			const wpn_def_t *w = Wpn_Def(k);
+@@ -296,6 +468,9 @@ static void fuzz(long steps)
+ 		for (k = 0; k < AMMO_MAXTYPES; k++) CHECK(p.ammo[k] >= 0);
+ 		CHECK(isfinite(p.accuracy) && p.accuracy >= 0);
+ 		CHECK(Wpn_MaxSpeed(&p) >= 0);
++		CHECK(p.shell >= 0 && p.shell <= 3 && (p.shell == 0 || p.reloaddone > 0));
++		CHECK(p.burstleft >= 0 && p.burstleft <= 2);
++		CHECK((p.events & ~31u) == 0);
+ 		if (fails) { printf("fuzz stopped at step %ld\n", i); return; }
+ 	}
+ }
+@@ -312,6 +487,10 @@ int main(int argc, char **argv)
+ 	test_pistol_accuracy();
+ 	test_shotgun_pellets();
+ 	test_scope_and_speed();
++	test_shotgun_shell_reload();
++	test_shotgun_interrupt_and_limits();
++	test_silencer();
++	test_burst();
+ 	test_damage();
+ 	test_penetration();
+ 	test_rng();

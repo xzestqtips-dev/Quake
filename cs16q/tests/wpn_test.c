@@ -206,6 +206,175 @@ static void test_scope_and_speed(void)
 	CHECK(p.nextattack > 9.5f);                        /* draw delay */
 }
 
+static void test_shotgun_shell_reload(void)
+{
+	wpn_player_t p; wpn_input_t in = stand(1); wpn_shot_t s; unsigned int seed = 3;
+	float st, ins, en, t;
+	int i, inserts = 0;
+	Wpn_ShellTimes(WPN_M3, &st, &ins, &en);
+	CHECK(st > 0 && ins > 0 && en > 0);
+	Wpn_ShellTimes(WPN_AK47, &st, &ins, &en);
+	CHECK(st == 0 && ins == 0 && en == 0);
+	CHECK(Wpn_IsShotgun(Wpn_Def(WPN_M3)) && Wpn_IsShotgun(Wpn_Def(WPN_XM1014)) && !Wpn_IsShotgun(Wpn_Def(WPN_AK47)));
+
+	Wpn_Reset(&p);
+	Wpn_Give(&p, WPN_M3);
+	p.clip[WPN_M3] = 5;                                   /* three shells missing */
+	Wpn_ShellTimes(WPN_M3, &st, &ins, &en);
+	CHECK(Wpn_Reload(&p, 10.0f) == 1);
+	CHECK(p.shell == 1 && (p.events & WPN_EV_SHELL_START));
+	CHECK(p.clip[WPN_M3] == 5);                           /* nothing loaded by the start animation */
+	CHECK(Wpn_Reload(&p, 10.1f) == 0);                    /* already running */
+	p.events = 0;
+	Wpn_Think(&p, 10.0f + st - 0.01f);
+	CHECK(p.shell == 1 && p.events == 0);
+	CHECK(Wpn_PrimaryAttack(&p, &in, 10.0f + st - 0.01f, &seed, &s) == 0);   /* cannot shoot before the first shell */
+	Wpn_Think(&p, 10.0f + st + 0.001f);
+	CHECK(p.shell == 2 && p.clip[WPN_M3] == 6 && (p.events & WPN_EV_SHELL_INSERT));
+	CHECK(p.reloaddone > 0);
+	/* one shell per insert time */
+	t = 10.0f + st;
+	for (i = 0; i < 3; i++)
+	{
+		t += ins;
+		p.events = 0;
+		Wpn_Think(&p, t + 0.001f);
+		if (p.events & WPN_EV_SHELL_INSERT) inserts++;
+	}
+	CHECK(inserts == 2);                                  /* shells 7 and 8; after the 8th the finish phase begins */
+	CHECK(p.clip[WPN_M3] == 8 && p.ammo[AMMO_BUCKSHOT] == 32 - 3);
+	CHECK(p.shell == 3 && (p.events & WPN_EV_SHELL_END));
+	CHECK(Wpn_PrimaryAttack(&p, &in, t + 0.01f, &seed, &s) == 0);   /* the pump */
+	Wpn_Think(&p, t + en + 0.01f);
+	CHECK(p.shell == 0 && p.reloaddone == 0);
+	p.firedown = 0;                                       /* trigger released */
+	CHECK(Wpn_PrimaryAttack(&p, &in, t + en + 0.02f, &seed, &s) == 1);
+	p.firedown = 0; p.nextattack = 0;
+	CHECK(Wpn_Reload(&p, t + 10.0f) == 1);                /* 7/8 now: reloads again */
+}
+
+static void test_shotgun_interrupt_and_limits(void)
+{
+	wpn_player_t p; wpn_input_t in = stand(1); wpn_shot_t s; unsigned int seed = 3;
+	float st, ins, en;
+	Wpn_ShellTimes(WPN_XM1014, &st, &ins, &en);
+	Wpn_Reset(&p);
+	Wpn_Give(&p, WPN_XM1014);
+	p.clip[WPN_XM1014] = 0;
+	p.ammo[AMMO_BUCKSHOT] = 2;
+	CHECK(Wpn_Reload(&p, 1.0f) == 1);
+	Wpn_Think(&p, 1.0f + st + 0.001f);
+	CHECK(p.clip[WPN_XM1014] == 1 && p.shell == 2);
+	/* firing between shells ends the reload and keeps what was loaded */
+	CHECK(Wpn_PrimaryAttack(&p, &in, 1.0f + st + 0.01f, &seed, &s) == 1);
+	CHECK(s.count == 6);
+	CHECK(p.shell == 0 && p.reloaddone == 0 && p.clip[WPN_XM1014] == 0 && p.ammo[AMMO_BUCKSHOT] == 1);
+	/* only one reserve shell: one insert, then the pump */
+	p.firedown = 0; p.nextattack = 0;
+	CHECK(Wpn_Reload(&p, 5.0f) == 1);
+	Wpn_Think(&p, 5.0f + st + 0.001f);
+	Wpn_Think(&p, 5.0f + st + ins + 0.002f);
+	CHECK(p.clip[WPN_XM1014] == 1 && p.ammo[AMMO_BUCKSHOT] == 0 && p.shell == 3);
+	/* a weapon switch cancels the whole thing */
+	p.shell = 2; p.reloaddone = 99;
+	Wpn_Give(&p, WPN_KNIFE);
+	CHECK(Wpn_Select(&p, WPN_KNIFE, 6.0f) == 1);
+	CHECK(p.shell == 0 && p.reloaddone == 0 && p.events == 0);
+	/* a late Wpn_Think after a long pause must not loop forever or overfill */
+	Wpn_Select(&p, WPN_XM1014, 7.0f);
+	p.clip[WPN_XM1014] = 0; p.ammo[AMMO_BUCKSHOT] = 32;
+	p.nextattack = 0;
+	CHECK(Wpn_Reload(&p, 8.0f) == 1);
+	Wpn_Think(&p, 1000.0f);
+	CHECK(p.clip[WPN_XM1014] == 7 && p.ammo[AMMO_BUCKSHOT] == 25 && p.shell == 0);
+}
+
+static void test_silencer(void)
+{
+	wpn_player_t p; wpn_input_t in = stand(1); wpn_shot_t s; unsigned int seed = 5;
+	float t = 5.0f;
+	Wpn_Reset(&p);
+	Wpn_Give(&p, WPN_USP); Wpn_Give(&p, WPN_M4A1);
+	CHECK(!(p.mode[WPN_USP] & WPN_MODE_SILENCED));
+	CHECK(p.mode[WPN_M4A1] & WPN_MODE_SILENCED);          /* the M4A1 starts silenced */
+	CHECK(Wpn_Select(&p, WPN_M4A1, 0.5f) == 1);
+	CHECK(Wpn_Select(&p, WPN_USP, 1.0f) == 1);
+	CHECK(Wpn_Secondary(&p, 1.0f) == WPN_SEC_BUSY);       /* still drawing */
+	CHECK(Wpn_PrimaryAttack(&p, &in, t, &seed, &s) == 1);
+	NEAR(s.dmgscale, 1.0, 1e-6);
+	p.firedown = 0;
+	CHECK(Wpn_Secondary(&p, t + 0.1f) == WPN_SEC_BUSY);   /* fire delay */
+	CHECK(Wpn_Secondary(&p, t + 1.0f) == WPN_SEC_SILENCER);
+	CHECK((p.mode[WPN_USP] & WPN_MODE_SILENCED) && (p.events & WPN_EV_ATTACH) && !(p.events & WPN_EV_DETACH));
+	CHECK(Wpn_PrimaryAttack(&p, &in, t + 2.0f, &seed, &s) == 0);   /* busy with the animation */
+	p.firedown = 0;
+	CHECK(Wpn_PrimaryAttack(&p, &in, t + 5.0f, &seed, &s) == 1);
+	NEAR(s.dmgscale, 30.0 / 34.0, 1e-5);
+	p.events = 0; p.firedown = 0;
+	CHECK(Wpn_Secondary(&p, t + 10.0f) == WPN_SEC_SILENCER);
+	CHECK(!(p.mode[WPN_USP] & WPN_MODE_SILENCED) && (p.events & WPN_EV_DETACH));
+	p.clip[WPN_USP] = 3;
+	CHECK(Wpn_Reload(&p, t + 20.0f) == 1);
+	CHECK(Wpn_Secondary(&p, t + 20.1f) == WPN_SEC_BUSY);  /* not while reloading */
+	/* M4A1: same toggle, no damage change; weapons without secondary say so */
+	Wpn_Select(&p, WPN_M4A1, t + 30.0f);
+	CHECK(Wpn_Secondary(&p, t + 40.0f) == WPN_SEC_SILENCER);
+	CHECK(!(p.mode[WPN_M4A1] & WPN_MODE_SILENCED));
+	CHECK(Wpn_PrimaryAttack(&p, &in, t + 50.0f, &seed, &s) == 1);
+	NEAR(s.dmgscale, 1.0, 1e-6);
+	Wpn_Give(&p, WPN_AK47);
+	Wpn_Select(&p, WPN_AK47, t + 60.0f);
+	CHECK(Wpn_Secondary(&p, t + 70.0f) == WPN_SEC_NONE);
+	Wpn_Give(&p, WPN_AWP);
+	Wpn_Select(&p, WPN_AWP, t + 80.0f);
+	CHECK(Wpn_Secondary(&p, t + 90.0f) == WPN_SEC_SCOPE && p.scoped == 1);
+}
+
+static void test_burst(void)
+{
+	wpn_player_t p; wpn_input_t in = stand(1), off = stand(0); wpn_shot_t s; unsigned int seed = 9;
+	float t = 5.0f, tt;
+	int shots = 0, i;
+	Wpn_Reset(&p);
+	Wpn_Give(&p, WPN_GLOCK18);
+	Wpn_Select(&p, WPN_GLOCK18, 0.0f);
+	CHECK(Wpn_Secondary(&p, t) == WPN_SEC_BURST && (p.mode[WPN_GLOCK18] & WPN_MODE_BURST));
+	/* one trigger pull = three shots with the gap, then the cooldown */
+	CHECK(Wpn_PrimaryAttack(&p, &in, t + 1.0f, &seed, &s) == 1);
+	CHECK(p.burstleft == 2 && p.clip[WPN_GLOCK18] == 19);
+	shots = 1;
+	CHECK(Wpn_BurstShot(&p, &in, t + 1.0f + 0.01f, &seed, &s) == 0);   /* too early */
+	CHECK(Wpn_PrimaryAttack(&p, &in, t + 1.0f + 0.06f, &seed, &s) == 0);   /* no manual shot in a burst */
+	for (tt = t + 1.0f, i = 0; i < 40 && p.burstleft > 0; i++)
+	{
+		tt += 0.02f;
+		if (Wpn_BurstShot(&p, &in, tt, &seed, &s)) { shots++; CHECK(s.count == 1); }
+	}
+	CHECK(shots == 3 && p.burstleft == 0 && p.clip[WPN_GLOCK18] == 17);
+	CHECK(Wpn_PrimaryAttack(&p, &in, tt + 0.1f, &seed, &s) == 0);      /* cooldown */
+	CHECK(Wpn_PrimaryAttack(&p, &off, tt + 0.2f, &seed, &s) == 0);
+	CHECK(Wpn_PrimaryAttack(&p, &in, tt + 1.0f, &seed, &s) == 1);      /* released and pressed again */
+	/* the burst stops when the magazine runs dry or a reload starts */
+	p.burstleft = 2; p.burstnext = 0; p.clip[WPN_GLOCK18] = 0;
+	CHECK(Wpn_BurstShot(&p, &in, 100.0f, &seed, &s) == 0 && p.burstleft == 0);
+	p.burstleft = 2; p.burstnext = 0; p.clip[WPN_GLOCK18] = 5; p.nextattack = 0;
+	CHECK(Wpn_Reload(&p, 100.0f) == 1 && p.burstleft == 0);
+	/* toggling is refused mid-burst, and works back */
+	p.reloaddone = 0; p.burstleft = 1;
+	CHECK(Wpn_Secondary(&p, 200.0f) == WPN_SEC_BUSY);
+	p.burstleft = 0;
+	CHECK(Wpn_Secondary(&p, 200.0f) == WPN_SEC_BURST && !(p.mode[WPN_GLOCK18] & WPN_MODE_BURST));
+	/* FAMAS has it too, and stays automatic in its normal mode */
+	Wpn_Give(&p, WPN_FAMAS);
+	Wpn_Select(&p, WPN_FAMAS, 300.0f);
+	in = stand(1);
+	CHECK(Wpn_PrimaryAttack(&p, &in, 310.0f, &seed, &s) == 1);
+	CHECK(Wpn_PrimaryAttack(&p, &in, 310.0f + Wpn_Def(WPN_FAMAS)->firedelay + 0.001f, &seed, &s) == 1);
+	p.nextattack = 0; p.firedown = 0;
+	CHECK(Wpn_Secondary(&p, 320.0f) == WPN_SEC_BURST);
+	CHECK(Wpn_PrimaryAttack(&p, &in, 330.0f, &seed, &s) == 1 && p.burstleft == 2);
+}
+
 static void test_damage(void)
 {
 	const wpn_def_t *ak = Wpn_Def(WPN_AK47), *awp = Wpn_Def(WPN_AWP);
@@ -268,26 +437,29 @@ static void fuzz(long steps)
 	unsigned int seed = 99, r = 7;
 	float now = 1.0f;
 	long i;
-	int ids[] = { WPN_KNIFE, WPN_USP, WPN_GLOCK18, WPN_DEAGLE, WPN_MP5N, WPN_AK47, WPN_M4A1, WPN_SCOUT, WPN_AWP, WPN_M3, 2, 99, -1 };
+	int ids[] = { WPN_KNIFE, WPN_USP, WPN_GLOCK18, WPN_DEAGLE, WPN_MP5N, WPN_AK47, WPN_M4A1, WPN_SCOUT, WPN_AWP, WPN_M3, 2, 99, -1, WPN_XM1014, WPN_FAMAS };
 	Wpn_Reset(&p);
-	for (i = 0; i < 13; i++) Wpn_Give(&p, ids[i]);
+	for (i = 0; i < 15; i++) Wpn_Give(&p, ids[i]);
 	for (i = 0; i < steps; i++)
 	{
 		int op, k;
 		r = r * 1664525u + 1013904223u;
-		op = (r >> 24) % 8;
+		op = (r >> 24) % 10;
 		now += (float)((r >> 8) & 0xff) / 1000.0f;
 		in = stand((r >> 5) & 1);
 		in.onground = (r >> 6) & 1; in.ducking = (r >> 7) & 1; in.speed2d = (float)((r >> 12) & 0x1ff);
 		switch (op)
 		{
-		case 0: Wpn_Select(&p, ids[(r >> 16) % 13], now); break;
+		case 0: Wpn_Select(&p, ids[(r >> 16) % 15], now); break;
 		case 1: Wpn_Reload(&p, now); break;
 		case 2: Wpn_Scope(&p, now); break;
 		case 3: p.ammo[1 + (r >> 20) % 10] = (int)((r >> 10) & 0x3f); break;
+		case 4: Wpn_Secondary(&p, now); break;
+		case 5: Wpn_BurstShot(&p, &in, now, &seed, &s); break;
 		default: Wpn_PrimaryAttack(&p, &in, now, &seed, &s); break;
 		}
 		Wpn_Think(&p, now);
+		p.events &= (unsigned)(r >> 3);      /* the game clears what it handled, sometimes all of it */
 		for (k = 0; k < WPN_MAXID; k++)
 		{
 			const wpn_def_t *w = Wpn_Def(k);
@@ -296,6 +468,9 @@ static void fuzz(long steps)
 		for (k = 0; k < AMMO_MAXTYPES; k++) CHECK(p.ammo[k] >= 0);
 		CHECK(isfinite(p.accuracy) && p.accuracy >= 0);
 		CHECK(Wpn_MaxSpeed(&p) >= 0);
+		CHECK(p.shell >= 0 && p.shell <= 3 && (p.shell == 0 || p.reloaddone > 0));
+		CHECK(p.burstleft >= 0 && p.burstleft <= 2);
+		CHECK((p.events & ~31u) == 0);
 		if (fails) { printf("fuzz stopped at step %ld\n", i); return; }
 	}
 }
@@ -312,6 +487,10 @@ int main(int argc, char **argv)
 	test_pistol_accuracy();
 	test_shotgun_pellets();
 	test_scope_and_speed();
+	test_shotgun_shell_reload();
+	test_shotgun_interrupt_and_limits();
+	test_silencer();
+	test_burst();
 	test_damage();
 	test_penetration();
 	test_rng();

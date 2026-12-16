@@ -64,12 +64,17 @@ static void build (blob_t *main, blob_t *tex, blob_t *grp, int split)
 	/* sequences, all 3 frames at 10 fps (0.2 s) sharing one animation: the state machine tests need the
 	 * labels (idle, draw, two shots, reload, holster) and a few events, not different motion */
 	{
-		static const struct { const char *label; int ev_frame, ev_code; const char *ev_opt; } defs[6] = {
+		static const struct { const char *label; int ev_frame, ev_code; const char *ev_opt; } defs[15] = {
 			{"idle", 1, 5001, ""}, {"draw", 2, 7002, ""}, {"shoot1", 0, 7001, "flash"},
-			{"shoot2", 0, 7001, "flash"}, {"reload", 1, 7004, "snd.wav"}, {"holster", -1, 0, ""}};
-		mstudioseqdesc_t qs[6]; int k;
+			{"shoot2", 0, 7001, "flash"}, {"reload", 1, 7004, "snd.wav"}, {"holster", -1, 0, ""},
+			/* 6.. : unsilenced variants (no reload_unsil on purpose), silencer and shotgun sequences */
+			{"idle_unsil", 1, 7010, ""}, {"shoot1_unsil", 0, 7011, ""}, {"draw_unsil", 2, 7012, ""},
+			{"add_silencer", 1, 7020, ""}, {"detach_silencer", 1, 7021, ""},
+			{"start_reload", 1, 7030, ""}, {"insert", 1, 7031, ""}, {"after_reload", 1, 7032, ""},
+			{"shoot_unsil_empty", -1, 0, ""}};
+		mstudioseqdesc_t qs[15]; int k;
 		memset (qs, 0, sizeof qs);
-		for (k = 0; k < 6; k++)
+		for (k = 0; k < 15; k++)
 		{
 			memset (&ev, 0, sizeof ev);
 			ev.frame = defs[k].ev_frame; ev.event = defs[k].ev_code; strcpy (ev.options, defs[k].ev_opt);
@@ -77,7 +82,7 @@ static void build (blob_t *main, blob_t *tex, blob_t *grp, int split)
 			if (defs[k].ev_frame >= 0) { qs[k].numevents = 1; qs[k].eventindex = put (main, &ev, sizeof ev); }
 			qs[k].animindex = animoff; qs[k].seqgroup = split ? 1 : 0;
 		}
-		h.numseq = 6; h.seqindex = put (main, qs, sizeof qs);
+		h.numseq = 15; h.seqindex = put (main, qs, sizeof qs);
 	}
 
 	memset (&at, 0, sizeof at); at.bone = 1;
@@ -246,6 +251,7 @@ static void anim_smoke (const studio_t *s)
 	sink += sum;
 }
 
+static void test_anim_modes (const studio_t *s);
 static void test_anim (const studio_t *s)
 {
 	static studio_anim_t a;
@@ -368,6 +374,62 @@ static void test_anim (const studio_t *s)
 	CHECK (a.state == SA_IDLE);
 }
 
+/* unsilenced set, silencer and shotgun sequences */
+static void test_anim_modes (const studio_t *s)
+{
+	static studio_anim_t a;
+	int i;
+
+	Studio_AnimInit (&a, s);
+	/* plain set never contains the unsil labels; the unsil set has what the model has, the rest falls back */
+	CHECK (a.sets[0].idle == 0 && a.sets[0].draw == 1 && a.sets[0].numfire == 2 && a.sets[0].reload == 4);
+	CHECK (a.sets[1].idle == 6 && a.sets[1].draw == 8 && a.sets[1].numfire == 1 && a.sets[1].fire[0] == 7);
+	CHECK (a.sets[1].reload == -1 && a.sets[1].holster == -1);          /* the empty dry-fire one is not a shot */
+	CHECK (a.set.role[SROLE_ATTACH] == 9 && a.set.role[SROLE_DETACH] == 10);
+	CHECK (a.set.role[SROLE_SHELL_START] == 11 && a.set.role[SROLE_SHELL_INSERT] == 12 && a.set.role[SROLE_SHELL_END] == 13);
+
+	Studio_AnimSetUnsil (&a, 1);
+	CHECK (a.unsil == 1 && a.set.idle == 6 && a.set.draw == 8 && a.set.numfire == 1 && a.set.fire[0] == 7);
+	CHECK (a.set.reload == 4 && a.set.holster == 5);                    /* fell back to the plain ones */
+	CHECK (a.set.role[SROLE_ATTACH] == 9);                              /* roles are shared */
+	CHECK (Studio_AnimTrigger (&a, STRIG_DRAW, 1.0f) == STRIG_ACCEPTED && a.seq == 8);
+	CHECK (Studio_AnimTrigger (&a, STRIG_FIRE, 1.0f) == STRIG_DEFERRED);   /* still drawing */
+	Studio_AnimUpdate (&a, 1.6f);                                       /* draw ended, idle_unsil running */
+	CHECK (a.state == SA_IDLE && a.seq == 6);
+	CHECK (Studio_AnimTrigger (&a, STRIG_FIRE, 2.0f) == STRIG_ACCEPTED && a.seq == 7);
+	Studio_AnimSetUnsil (&a, 0);                                        /* the swap waits for the shot to end... */
+	CHECK (a.seq == 7);
+	Studio_AnimUpdate (&a, 2.5f);
+	CHECK (a.state == SA_IDLE && a.seq == 0);                           /* ...then idle is the plain one */
+	Studio_AnimSetUnsil (&a, 1);                                        /* a playing idle swaps at once */
+	CHECK (a.state == SA_IDLE && a.seq == 6);
+	Studio_AnimSetUnsil (&a, 1);
+	CHECK (a.seq == 6);                                                 /* no change, no restart */
+
+	/* one-shot roles: play once as CUSTOM, then idle; events delivered */
+	evn = 0; Studio_AnimSetEventHandler (&a, on_event, 0);
+	CHECK (Studio_AnimPlayRole (&a, SROLE_ATTACH, 5.0f) == STRIG_ACCEPTED);
+	CHECK (a.state == SA_CUSTOM && a.seq == 9);
+	Studio_AnimUpdate (&a, 5.5f);
+	CHECK (count_ev (7020) == 1);
+	Studio_AnimUpdate (&a, 6.0f);
+	CHECK (a.state == SA_IDLE && a.seq == 6);
+	CHECK (Studio_AnimPlayRole (&a, SROLE_SHELL_INSERT, 7.0f) == STRIG_ACCEPTED && a.seq == 12);
+	CHECK (Studio_AnimPlayRole (&a, SROLE_SHELL_INSERT, 7.05f) == STRIG_ACCEPTED && a.seq == 12);   /* next shell cuts in */
+	CHECK (Studio_AnimPlayRole (&a, SROLE_NUM, 7.1f) == STRIG_REJECTED);
+	CHECK (Studio_AnimPlayRole (&a, (studio_role_t)-1, 7.1f) == STRIG_REJECTED);
+	/* not while the weapon is down or was never drawn */
+	CHECK (Studio_AnimTrigger (&a, STRIG_HOLSTER, 8.0f) == STRIG_ACCEPTED);
+	CHECK (Studio_AnimPlayRole (&a, SROLE_ATTACH, 8.1f) == STRIG_REJECTED);
+	Studio_AnimInit (&a, s);
+	CHECK (Studio_AnimPlayRole (&a, SROLE_ATTACH, 0.0f) == STRIG_REJECTED);
+	/* a model with none of these: everything is rejected, unsil is a no-op */
+	for (i = 0; i < SROLE_NUM; i++)
+		a.set.role[i] = -1;
+	Studio_AnimTrigger (&a, STRIG_DRAW, 0.0f);
+	CHECK (Studio_AnimPlayRole (&a, SROLE_DETACH, 0.5f) == STRIG_REJECTED);
+}
+
 static int run_one (const unsigned char *m, int msz, const unsigned char *t, int tsz, const unsigned char *g, int gsz)
 {
 	studio_t s;
@@ -464,6 +526,7 @@ int main (int argc, char **argv)
 
 	/* animation state machine */
 	test_anim (&s);
+	test_anim_modes (&s);
 
 	/* 2. split model without its extra files must be rejected, not crash */
 	memset (&s, 0, sizeof s); s.data = pm.b; s.size = pm.n;

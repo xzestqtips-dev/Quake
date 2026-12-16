@@ -326,7 +326,7 @@ static void SCR_CalcRefdef (void)
 	else 
 		r_refdef.vrect.y = (h - r_refdef.vrect.height)/2;
 
-	r_refdef.fov_x = scr_fov.value;
+	r_refdef.fov_x = CSFX_Fov (scr_fov.value);	// cs16q: zoomed while scoped
 	r_refdef.fov_y = CalcFov (r_refdef.fov_x, r_refdef.vrect.width, r_refdef.vrect.height);
 
 	scr_vrect = r_refdef.vrect;
@@ -853,9 +853,9 @@ void SCR_UpdateScreen (void)
 	//
 	// determine size of refresh window
 	//
-	if (oldfov != scr_fov.value)
+	if (oldfov != CSFX_Fov (scr_fov.value))
 	{
-		oldfov = scr_fov.value;
+		oldfov = CSFX_Fov (scr_fov.value);
 		vid.recalc_refdef = true;
 	}
 
@@ -905,7 +905,8 @@ void SCR_UpdateScreen (void)
 	}
 	else
 	{
-		if (crosshair.value)
+		CSFX_DrawScope ();	// cs16q: sniper scope mask
+		if (crosshair.value && !CSFX_ScopeOverlay ())
 			Draw_Character (scr_vrect.x + scr_vrect.width/2, scr_vrect.y + scr_vrect.height/2, '+');
 		
 		SCR_DrawRam ();
